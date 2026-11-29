@@ -51,7 +51,7 @@ var (
 	defaultLoginScopes = []string{"https://graph.microsoft.com/.default"}
 
 	defaultSelectUsers   = []string{"id", "accountEnabled", "userPrincipalName", "mail", "displayName", "givenName", "surname", "jobTitle", "officeLocation", "mobilePhone", "businessPhones"}
-	defaultSelectGroups  = []string{"id", "displayName"}
+	defaultSelectGroups  = []string{"id", "displayName", "createdDateTime"}
 	defaultSelectDevices = []string{"id", "accountEnabled", "deviceId", "displayName", "operatingSystem", "operatingSystemVersion", "physicalIds", "extensionAttributes", "alternativeSecurityIds"}
 )
 

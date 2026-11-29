@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -243,6 +244,158 @@ func TestFullSync_EmptyGroupIDSkipped(t *testing.T) {
 	ug, ok := docs[0].Fields["user.group"].([]GroupECS)
 	if !ok || len(ug) != 1 || ug[0].ID != "g1" {
 		t.Errorf("u1 user.group = %v; want [{g1 Engineering}]", docs[0].Fields["user.group"])
+	}
+}
+
+// TestSync_DeletedGroupSkipped checks that a group whose members can't be
+// fetched because it was deleted after it was listed is left out of the
+// memberships, and that the sync continues.
+func TestSync_DeletedGroupSkipped(t *testing.T) {
+	srv, cfg := startTestGraph(t, testGraphOpts{
+		fullUsers: []json.RawMessage{
+			rawUser("u1", map[string]any{"displayName": "Alice"}),
+		},
+		fullDevices: []json.RawMessage{},
+		groups: []Group{
+			{ID: "g1", DisplayName: "Engineering"},
+			{ID: "g2", DisplayName: "Deleted"},
+		},
+		groupMembers: map[string][]Member{
+			"g1": {{ID: "u1", Type: odataTypeUser}},
+		},
+		groupStatus:  map[string]int{"g2": http.StatusNotFound},
+		deviceOwners: map[string][]map[string]any{},
+		deviceUsers:  map[string][]map[string]any{},
+	})
+	defer srv.Close()
+
+	p := NewWithClient(cfg, srv.Client())
+	store := newTestStore()
+	docs := collectDocs(t.Context(), t, p, store, true)
+	if len(docs) != 1 {
+		t.Fatalf("got %d docs; want 1", len(docs))
+	}
+	ug, ok := docs[0].Fields["user.group"].([]GroupECS)
+	if !ok || len(ug) != 1 || ug[0].ID != "g1" {
+		t.Errorf("u1 user.group = %v; want [{g1 Engineering}]", docs[0].Fields["user.group"])
+	}
+
+	// The incremental sync builds the group graph too. collectDocs fails
+	// the test if it returns an error.
+	collectDocs(t.Context(), t, p, store, false)
+}
+
+// TestSync_SkippedGroupLogLevel checks that a group skipped because its
+// members return 404 is logged as a deletion at info level, unless it may
+// be a new group that has not replicated or its members were only partly
+// fetched, which are logged as warnings. A skipped group that is known to
+// be new, or whose members were partly fetched, makes the sync incomplete.
+func TestSync_SkippedGroupLogLevel(t *testing.T) {
+	old := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		name           string
+		created        time.Time
+		laterPage      bool
+		want           string
+		wantIncomplete bool
+	}{
+		{name: "deleted", created: old, want: `level=INFO msg="group deleted during sync, skipping"`},
+		{name: "recent", created: time.Now().Add(-5 * time.Minute), want: `level=WARN msg="group not found, it may be new and not yet replicated, skipping group"`, wantIncomplete: true},
+		{name: "created_unknown", want: `level=WARN msg="group not found, it may be new and not yet replicated, skipping group"`},
+		{name: "later_page", created: old, laterPage: true, want: `level=WARN msg="group members incomplete, skipping group"`, wantIncomplete: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			opts := testGraphOpts{
+				fullUsers: []json.RawMessage{
+					rawUser("u1", map[string]any{"displayName": "Alice"}),
+				},
+				// A changed user makes the incremental sync build the
+				// membership graph.
+				deltaUsers: []json.RawMessage{
+					rawUser("u1", map[string]any{"displayName": "Alice"}),
+				},
+				fullDevices: []json.RawMessage{},
+				groups: []Group{
+					{ID: "g1", DisplayName: "Engineering"},
+					{ID: "g2", DisplayName: "Gone", CreatedDateTime: test.created},
+				},
+				groupMembers: map[string][]Member{
+					"g1": {{ID: "u1", Type: odataTypeUser}},
+					"g2": {{ID: "u1", Type: odataTypeUser}},
+				},
+				deviceOwners: map[string][]map[string]any{},
+				deviceUsers:  map[string][]map[string]any{},
+			}
+			if test.laterPage {
+				opts.groupLaterPageStatus = map[string]int{"g2": http.StatusNotFound}
+			} else {
+				opts.groupStatus = map[string]int{"g2": http.StatusNotFound}
+			}
+			srv, cfg := startTestGraph(t, opts)
+			defer srv.Close()
+
+			var logs strings.Builder
+			var docs []entcollect.Document
+			pub := func(_ context.Context, doc entcollect.Document) error {
+				docs = append(docs, doc)
+				return nil
+			}
+			p := NewWithClient(cfg, srv.Client())
+			store := newTestStore()
+			log := slog.New(slog.NewTextHandler(&logs, nil))
+			err := p.FullSync(t.Context(), store, pub, log)
+			checkIncomplete(t, "FullSync", err, test.wantIncomplete)
+			if strings.Contains(logs.String(), "created=0001-01-01") {
+				t.Errorf("log reports an unknown creation time as a date:\n%s", logs.String())
+			}
+			if !strings.Contains(logs.String(), test.want) {
+				t.Errorf("log does not contain %s:\n%s", test.want, logs.String())
+			}
+			if len(docs) != 1 {
+				t.Fatalf("got %d docs; want 1", len(docs))
+			}
+			ug, ok := docs[0].Fields["user.group"].([]GroupECS)
+			if !ok || len(ug) != 1 || ug[0].ID != "g1" {
+				t.Errorf("u1 user.group = %v; want [{g1 Engineering}]", docs[0].Fields["user.group"])
+			}
+
+			err = p.IncrementalSync(t.Context(), store, pub, log)
+			checkIncomplete(t, "IncrementalSync", err, test.wantIncomplete)
+		})
+	}
+}
+
+// checkIncomplete fails the test unless err is nil, or is an
+// *entcollect.IncompleteError when want is true.
+func checkIncomplete(t *testing.T, name string, err error, want bool) {
+	t.Helper()
+	var incomplete *entcollect.IncompleteError
+	got := errors.As(err, &incomplete)
+	if got != want || (err != nil && !got) {
+		t.Fatalf("%s error = %v; want incomplete %t", name, err, want)
+	}
+}
+
+// TestSync_GroupMembersError checks that an error other than 404 fetching
+// a group's members still fails the sync.
+func TestSync_GroupMembersError(t *testing.T) {
+	srv, cfg := startTestGraph(t, testGraphOpts{
+		fullUsers: []json.RawMessage{
+			rawUser("u1", map[string]any{"displayName": "Alice"}),
+		},
+		fullDevices:  []json.RawMessage{},
+		groups:       []Group{{ID: "g1", DisplayName: "Engineering"}},
+		groupStatus:  map[string]int{"g1": http.StatusForbidden},
+		deviceOwners: map[string][]map[string]any{},
+		deviceUsers:  map[string][]map[string]any{},
+	})
+	defer srv.Close()
+
+	p := NewWithClient(cfg, srv.Client())
+	pub := func(context.Context, entcollect.Document) error { return nil }
+	err := p.FullSync(t.Context(), newTestStore(), pub, slog.New(slog.DiscardHandler))
+	if err == nil || !strings.Contains(err.Error(), "members for group g1") {
+		t.Errorf("FullSync error = %v; want the error fetching the members of g1", err)
 	}
 }
 
@@ -1098,6 +1251,12 @@ type testGraphOpts struct {
 
 	groups       []Group
 	groupMembers map[string][]Member
+	// groupStatus holds the status code of the member requests for a
+	// group, if they do not succeed.
+	groupStatus map[string]int
+	// groupLaterPageStatus holds the status code of the second page of
+	// members for a group. The first page succeeds and links to it.
+	groupLaterPageStatus map[string]int
 
 	deviceOwners map[string][]map[string]any
 	deviceUsers  map[string][]map[string]any
@@ -1160,7 +1319,15 @@ func testGraphMux(t testing.TB, opts testGraphOpts, srvURL *string) *http.ServeM
 	})
 
 	mux.HandleFunc("GET /v1.0/groups", func(w http.ResponseWriter, r *http.Request) {
-		err := json.NewEncoder(w).Encode(deltaResponse[Group]{Value: opts.groups})
+		groups := opts.groups
+		// Graph returns createdDateTime only if it is selected.
+		if sel := r.URL.Query().Get("$select"); sel != "" && !slices.Contains(strings.Split(sel, ","), "createdDateTime") {
+			groups = slices.Clone(groups)
+			for i := range groups {
+				groups[i].CreatedDateTime = time.Time{}
+			}
+		}
+		err := json.NewEncoder(w).Encode(deltaResponse[Group]{Value: groups})
 		if err != nil {
 			t.Errorf("encode groups: %v", err)
 		}
@@ -1173,7 +1340,25 @@ func testGraphMux(t testing.TB, opts testGraphOpts, srvURL *string) *http.ServeM
 			return
 		}
 		groupID := parts[3]
+		if code, ok := opts.groupStatus[groupID]; ok {
+			http.Error(w, http.StatusText(code), code)
+			return
+		}
 		members := opts.groupMembers[groupID]
+		if code, ok := opts.groupLaterPageStatus[groupID]; ok {
+			if r.URL.Query().Get("page") == "2" {
+				http.Error(w, http.StatusText(code), code)
+				return
+			}
+			err := json.NewEncoder(w).Encode(deltaResponse[Member]{
+				Value:    members,
+				NextLink: *srvURL + r.URL.Path + "?page=2",
+			})
+			if err != nil {
+				t.Errorf("encode group members: %v", err)
+			}
+			return
+		}
 		err := json.NewEncoder(w).Encode(deltaResponse[Member]{Value: members})
 		if err != nil {
 			t.Errorf("encode group members: %v", err)

@@ -36,6 +36,9 @@ var ErrDeltaExpired = errors.New("delta link expired")
 type Group struct {
 	ID          string `json:"id"`
 	DisplayName string `json:"displayName"`
+	// CreatedDateTime is when the group was created, or zero if it was
+	// not selected.
+	CreatedDateTime time.Time `json:"createdDateTime"`
 }
 
 // Member is a member entry from a group's member list.
@@ -201,6 +204,9 @@ func (g *graphClient) getGroupMembers(ctx context.Context, groupID string) ([]Me
 	for {
 		var resp deltaResponse[Member]
 		if err := g.doJSON(ctx, fetchURL, &resp); err != nil {
+			if fetchURL != startURL && errors.Is(err, errNotFound) {
+				return nil, fmt.Errorf("fetch members for group %s after %d members: %w: %w", groupID, len(all), errLaterPageNotFound, err)
+			}
 			return nil, fmt.Errorf("fetch members for group %s: %w", groupID, err)
 		}
 		all = append(all, resp.Value...)
@@ -213,6 +219,11 @@ func (g *graphClient) getGroupMembers(ctx context.Context, groupID string) ([]Me
 		fetchURL = resp.NextLink
 	}
 }
+
+// errLaterPageNotFound is wrapped by the error getGroupMembers returns when
+// a page after the first returns 404, so the members fetched so far are
+// incomplete.
+var errLaterPageNotFound = errors.New("later page not found")
 
 // getDeviceRegistered fetches registered owners or users for a device.
 func (g *graphClient) getDeviceRegistered(ctx context.Context, deviceID, relation string) ([]map[string]any, error) {
@@ -406,12 +417,20 @@ func (g *graphClient) doRequest(ctx context.Context, reqURL string) ([]byte, err
 			g.log.Warn("server error", "status", resp.StatusCode, "url", reqURL)
 			continue
 
+		case resp.StatusCode == http.StatusNotFound:
+			return nil, fmt.Errorf("%w: %s", errNotFound, string(body))
+
 		default:
 			return nil, fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(body))
 		}
 	}
 	return nil, fmt.Errorf("all %d attempts failed for %s", maxRetryAttempts, reqURL)
 }
+
+// errNotFound is wrapped by the error doRequest returns for a 404 response,
+// for example for the members of a group deleted after it was listed. A
+// 404 is not retried.
+var errNotFound = errors.New("unexpected status 404")
 
 func retryDelay(attempt int) time.Duration {
 	return min(time.Duration(1<<uint(attempt-1))*retryBaseDelay, retryMaxDelay)

@@ -98,7 +98,8 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 		log.Info("fetched devices", "count", len(devices))
 	}
 
-	mg, err := p.buildGraph(ctx, gc)
+	var skipped skippedGroups
+	mg, err := p.buildGraph(ctx, gc, &skipped)
 	if err != nil {
 		return fmt.Errorf("entraid: build membership graph: %w", err)
 	}
@@ -194,7 +195,7 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 		}
 	}
 
-	return nil
+	return skipped.err()
 }
 
 // IncrementalSync fetches only entities changed since the last sync
@@ -259,7 +260,8 @@ func (p *Provider) IncrementalSync(ctx context.Context, store entcollect.Store, 
 		return nil
 	}
 
-	mg, err := p.buildGraph(ctx, gc)
+	var skipped skippedGroups
+	mg, err := p.buildGraph(ctx, gc, &skipped)
 	if err != nil {
 		return fmt.Errorf("entraid: build membership graph: %w", err)
 	}
@@ -355,7 +357,7 @@ func (p *Provider) IncrementalSync(ctx context.Context, store entcollect.Store, 
 		}
 	}
 
-	return nil
+	return skipped.err()
 }
 
 func (p *Provider) newGraphClient(log *slog.Logger) *graphClient {
@@ -368,7 +370,10 @@ func (p *Provider) newGraphClient(log *slog.Logger) *graphClient {
 	}
 }
 
-func (p *Provider) buildGraph(ctx context.Context, gc *graphClient) (membershipGraph, error) {
+// buildGraph builds the group membership graph. A group that may still
+// exist but whose members could not be fetched is left out and recorded in
+// skipped.
+func (p *Provider) buildGraph(ctx context.Context, gc *graphClient, skipped *skippedGroups) (membershipGraph, error) {
 	groups, err := gc.getGroups(ctx, p.cfg.SelectGroups)
 	if err != nil {
 		return nil, err
@@ -379,26 +384,74 @@ func (p *Provider) buildGraph(ctx context.Context, gc *graphClient) (membershipG
 		return nil, fmt.Errorf("open scratch storage: %w", err)
 	}
 
+	now := time.Now()
 	for _, g := range groups {
 		if g.ID == "" {
 			gc.log.Warn("skipping group with empty id", slog.String("displayName", g.DisplayName))
 			continue
 		}
-		if err := mg.addGroup(g); err != nil {
-			mg.close()
-			return nil, fmt.Errorf("add group %s: %w", g.ID, err)
-		}
+		// A group that is skipped is left out of every membership.
 		members, err := gc.getGroupMembers(ctx, g.ID)
-		if err != nil {
-			mg.close()
-			return nil, fmt.Errorf("members for group %s: %w", g.ID, err)
+		switch {
+		case errors.Is(err, errLaterPageNotFound):
+			gc.log.Warn("group members incomplete, skipping group", slog.String("group", g.ID), slog.String("displayName", g.DisplayName), slog.Any("error", err))
+			skipped.add(g.ID, err)
+			continue
+		case errors.Is(err, errNotFound) && g.CreatedDateTime.IsZero():
+			// The group's age is unknown because createdDateTime was
+			// not selected, so it may be a new group that has not
+			// replicated. Most such groups were deleted, so the sync
+			// is not reported as incomplete.
+			gc.log.Warn("group not found, it may be new and not yet replicated, skipping group", slog.String("group", g.ID), slog.String("displayName", g.DisplayName))
+			continue
+		case errors.Is(err, errNotFound) && now.Sub(g.CreatedDateTime) < recentGroupAge:
+			// Graph returns 404 for a new group until it has
+			// replicated, as it does for a deleted group.
+			gc.log.Warn("group not found, it may be new and not yet replicated, skipping group", slog.String("group", g.ID), slog.String("displayName", g.DisplayName), slog.Time("created", g.CreatedDateTime))
+			skipped.add(g.ID, err)
+			continue
+		case errors.Is(err, errNotFound):
+			gc.log.Info("group deleted during sync, skipping", slog.String("group", g.ID), slog.String("displayName", g.DisplayName))
+			continue
+		case err != nil:
+			return nil, errors.Join(fmt.Errorf("members for group %s: %w", g.ID, err), mg.close())
+		}
+		if err := mg.addGroup(g); err != nil {
+			return nil, errors.Join(fmt.Errorf("add group %s: %w", g.ID, err), mg.close())
 		}
 		if err := mg.addMembers(g.ID, members); err != nil {
-			mg.close()
-			return nil, fmt.Errorf("add members for group %s: %w", g.ID, err)
+			return nil, errors.Join(fmt.Errorf("add members for group %s: %w", g.ID, err), mg.close())
 		}
 	}
 	return mg, nil
+}
+
+// recentGroupAge is how long after a group is created a 404 for it may
+// mean it has not replicated yet. Replication normally takes seconds to
+// minutes.
+const recentGroupAge = time.Hour
+
+// skippedGroups records groups that were left out of the membership graph
+// although they may still exist.
+type skippedGroups struct {
+	n     int
+	first error
+}
+
+func (s *skippedGroups) add(groupID string, err error) {
+	if s.n == 0 {
+		s.first = fmt.Errorf("group %s: %w", groupID, err)
+	}
+	s.n++
+}
+
+// err returns an *entcollect.IncompleteError describing the skipped
+// groups, or nil if there were none.
+func (s *skippedGroups) err() error {
+	if s.n == 0 {
+		return nil
+	}
+	return &entcollect.IncompleteError{Err: fmt.Errorf("entraid: %d groups that may still exist were skipped; first: %w", s.n, s.first)}
 }
 
 // userAzureAD returns the azure_ad field of the document for u: its
