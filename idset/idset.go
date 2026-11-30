@@ -12,6 +12,9 @@
 //	for _, entity := range fetched {
 //	    s.Add(entity.ID)     // mark every entity seen this sync
 //	}
+//	if err := s.CheckNotEmptied(); err != nil {
+//	    return err           // found nothing, but found some before
+//	}
 //	gone := s.Missing()      // IDs present before but not now
 //	s.Save(store)            // persist updated shards
 package idset
@@ -25,6 +28,10 @@ import (
 
 	"github.com/elastic/entcollect"
 )
+
+// ErrEmptied is wrapped by the error [Set.CheckNotEmptied] returns when a
+// sync found no entities although the previous sync found some.
+var ErrEmptied = errors.New("no entities found")
 
 // meta is the persisted metadata for a Set.
 type meta struct {
@@ -202,6 +209,28 @@ func (s *Set) Missing() []string {
 func contains(m map[string]struct{}, key string) bool {
 	_, ok := m[key]
 	return ok
+}
+
+// CheckNotEmptied returns an error wrapping ErrEmptied if the set loaded
+// from the previous sync had IDs and none have been added in the current
+// sync. A listing that suddenly returns nothing is far more likely to be a
+// failed or malformed response than the deletion of every entity, so a
+// provider should fail the sync rather than report every previous ID as
+// deleted.
+func (s *Set) CheckNotEmptied() error {
+	prev := 0
+	for _, m := range s.prev {
+		prev += len(m)
+	}
+	if prev == 0 {
+		return nil
+	}
+	for _, m := range s.curr {
+		if len(m) != 0 {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w, but the previous sync found %d; if they have all been deleted, clear the stored state", ErrEmptied, prev)
 }
 
 // Save writes changed shards and metadata to the store. Only shards

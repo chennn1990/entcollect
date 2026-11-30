@@ -96,16 +96,24 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 	now := time.Now().UTC()
 	enrich := p.cfg.enrichmentSet()
 
+	// The ID sets and cursors of the kinds synced. Deletions are reported,
+	// and the sets and cursors saved, after every kind has been collected.
+	var (
+		users, devices           *idset.Set
+		latestUser, latestDevice time.Time
+	)
+
 	if p.cfg.wantUsers() {
-		users := idset.New(p.cfg.IDSetShards, idset.WithPrefix("okta.users."))
+		users = idset.New(p.cfg.IDSetShards, idset.WithPrefix("okta.users."))
 		if err := users.Load(store); err != nil {
 			return fmt.Errorf("okta: load users idset: %w", err)
 		}
 
-		allUsers, latestUser, err := p.fetchAllUsers(ctx, cli, key, lim, log)
+		allUsers, latest, err := p.fetchAllUsers(ctx, cli, key, lim, log)
 		if err != nil {
 			return err
 		}
+		latestUser = latest
 
 		var gs *groupStore
 		if enrich["groups"] {
@@ -161,30 +169,10 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 			}
 		}
 
-		for _, id := range users.Missing() {
-			if err := pub(ctx, entcollect.Document{
-				ID:        id,
-				Kind:      entcollect.KindUser,
-				Action:    entcollect.ActionDeleted,
-				Timestamp: now,
-				Fields:    map[string]any{"user.id": id},
-			}); err != nil {
-				return fmt.Errorf("okta: publish user deletion: %w", err)
-			}
-		}
-
-		if err := users.Save(store); err != nil {
-			return fmt.Errorf("okta: save users idset: %w", err)
-		}
-		if !latestUser.IsZero() {
-			if err := store.Set(keyCursorUserLastSync, latestUser); err != nil {
-				return fmt.Errorf("okta: set user cursor: %w", err)
-			}
-		}
 	}
 
 	if p.cfg.wantDevices() {
-		devices := idset.New(p.cfg.IDSetShards, idset.WithPrefix("okta.devices."))
+		devices = idset.New(p.cfg.IDSetShards, idset.WithPrefix("okta.devices."))
 		if err := devices.Load(store); err != nil {
 			return fmt.Errorf("okta: load devices idset: %w", err)
 		}
@@ -194,7 +182,6 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 			return err
 		}
 
-		var latestDevice time.Time
 		for i := range allDevices {
 			d := &allDevices[i]
 			if d.LastUpdated.After(latestDevice) {
@@ -231,6 +218,45 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 			}
 		}
 
+	}
+
+	// Check every kind before reporting any deletions, so that a kind that
+	// came back empty stops them all.
+	for _, k := range []struct {
+		name string
+		ids  *idset.Set
+	}{{"users", users}, {"devices", devices}} {
+		if k.ids == nil {
+			continue
+		}
+		if err := k.ids.CheckNotEmptied(); err != nil {
+			return fmt.Errorf("okta: %s: %w", k.name, err)
+		}
+	}
+
+	if users != nil {
+		for _, id := range users.Missing() {
+			if err := pub(ctx, entcollect.Document{
+				ID:        id,
+				Kind:      entcollect.KindUser,
+				Action:    entcollect.ActionDeleted,
+				Timestamp: now,
+				Fields:    map[string]any{"user.id": id},
+			}); err != nil {
+				return fmt.Errorf("okta: publish user deletion: %w", err)
+			}
+		}
+		if err := users.Save(store); err != nil {
+			return fmt.Errorf("okta: save users idset: %w", err)
+		}
+		if !latestUser.IsZero() {
+			if err := store.Set(keyCursorUserLastSync, latestUser); err != nil {
+				return fmt.Errorf("okta: set user cursor: %w", err)
+			}
+		}
+	}
+
+	if devices != nil {
 		for _, id := range devices.Missing() {
 			if err := pub(ctx, entcollect.Document{
 				ID:        id,
@@ -242,7 +268,6 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 				return fmt.Errorf("okta: publish device deletion: %w", err)
 			}
 		}
-
 		if err := devices.Save(store); err != nil {
 			return fmt.Errorf("okta: save devices idset: %w", err)
 		}

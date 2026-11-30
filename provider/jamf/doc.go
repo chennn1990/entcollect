@@ -16,5 +16,7 @@
 //     response are detected via an [idset.Set] and emitted with
 //     [entcollect.ActionDeleted]. This is an addition relative to the legacy
 //     beats entity-analytics-jamf provider, which did not detect inventory
-//     absences as deletions.
+//     absences as deletions. A sync that finds no devices after one that
+//     found some fails instead (see [idset.Set.CheckNotEmptied]), as does
+//     a page with no devices before totalCount devices have been read.
 package jamf

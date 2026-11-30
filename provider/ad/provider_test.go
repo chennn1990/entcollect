@@ -5,6 +5,7 @@
 package ad_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -24,6 +25,7 @@ import (
 	"github.com/jimlambrt/gldap"
 
 	"github.com/elastic/entcollect"
+	"github.com/elastic/entcollect/idset"
 	"github.com/elastic/entcollect/provider/ad"
 )
 
@@ -855,6 +857,68 @@ func TestFullSync_GroupCheckError(t *testing.T) {
 				return strings.Contains(r.filter, "objectCategory=person") && strings.EqualFold(r.base, base)
 			}) {
 				t.Errorf("no user search of %q; searches: %v", base, ts.searchLog())
+			}
+		})
+	}
+}
+
+// TestFullSync_EmptiedFails checks that a full sync that finds no users or
+// no devices, after a sync that found some, fails without reporting any
+// deletion, including that of an entity of the other kind.
+func TestFullSync_EmptiedFails(t *testing.T) {
+	for _, kind := range []string{"users", "devices"} {
+		t.Run(kind, func(t *testing.T) {
+			entry := func(cn string) ldapEntry {
+				dn := "cn=" + cn + ",dc=example,dc=com"
+				return ldapEntry{dn: dn, attrs: map[string][]string{
+					"distinguishedName": {dn},
+					"whenChanged":       {"20260101120000.0Z"},
+				}}
+			}
+			fix := &ldapFixture{
+				users:   []ldapEntry{entry("alice"), entry("bob")},
+				devices: []ldapEntry{entry("host1"), entry("host2")},
+			}
+			url := startTestLDAPServer(t, fix)
+			p := newTestProvider(t, url)
+			store := newMemStore()
+			collectDocs(t.Context(), t, p, store, true)
+
+			cursors := make(map[string]json.RawMessage)
+			for _, k := range []string{"user", "device"} {
+				key := "ad.cursor." + k + ".when_changed"
+				cursors[key] = store.data[key]
+			}
+
+			// Empty one kind, and remove one entity of the other and
+			// change the one left, so that its cursor would move.
+			if kind == "users" {
+				fix.users = nil
+				fix.devices = fix.devices[:1]
+				fix.devices[0].attrs["whenChanged"] = []string{"20260201120000.0Z"}
+			} else {
+				fix.devices = nil
+				fix.users = fix.users[:1]
+				fix.users[0].attrs["whenChanged"] = []string{"20260201120000.0Z"}
+			}
+			var deleted []string
+			pub := func(_ context.Context, doc entcollect.Document) error {
+				if doc.Action == entcollect.ActionDeleted {
+					deleted = append(deleted, doc.ID)
+				}
+				return nil
+			}
+			err := p.FullSync(t.Context(), store, pub, slog.New(slog.NewTextHandler(&testLogWriter{t}, nil)))
+			if !errors.Is(err, idset.ErrEmptied) {
+				t.Errorf("FullSync error = %v; want %v", err, idset.ErrEmptied)
+			}
+			if len(deleted) != 0 {
+				t.Errorf("deleted %v; want none", deleted)
+			}
+			for key, want := range cursors {
+				if got := store.data[key]; !bytes.Equal(got, want) {
+					t.Errorf("%s = %s after failed sync; want %s", key, got, want)
+				}
 			}
 		})
 	}

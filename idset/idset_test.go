@@ -6,8 +6,10 @@ package idset
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/elastic/entcollect"
@@ -102,6 +104,52 @@ func TestDetectMultipleMissing(t *testing.T) {
 		if missing[i] != want[i] {
 			t.Errorf("Missing()[%d] = %q; want %q", i, missing[i], want[i])
 		}
+	}
+}
+
+func TestCheckNotEmptied(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		firstRun    bool // Nothing was saved before.
+		prev, curr  []string
+		wantEmptied bool
+	}{
+		{name: "first_run", firstRun: true},
+		{name: "still_empty", prev: nil, curr: nil},
+		{name: "some_left", prev: []string{"a", "b"}, curr: []string{"a"}},
+		{name: "all_replaced", prev: []string{"a", "b"}, curr: []string{"c"}},
+		{name: "emptied", prev: []string{"a", "b"}, curr: nil, wantEmptied: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := newTestStore()
+			if !test.firstRun {
+				s1 := New(4)
+				if err := s1.Load(store); err != nil {
+					t.Fatal(err)
+				}
+				for _, id := range test.prev {
+					s1.Add(id)
+				}
+				if err := s1.Save(store); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			s2 := New(4)
+			if err := s2.Load(store); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range test.curr {
+				s2.Add(id)
+			}
+			err := s2.CheckNotEmptied()
+			if got := errors.Is(err, ErrEmptied); got != test.wantEmptied {
+				t.Fatalf("CheckNotEmptied() = %v; want emptied %t", err, test.wantEmptied)
+			}
+			if test.wantEmptied && !strings.Contains(err.Error(), fmt.Sprintf("previous sync found %d", len(test.prev))) {
+				t.Errorf("CheckNotEmptied() = %v; want the previous count %d", err, len(test.prev))
+			}
+		})
 	}
 }
 

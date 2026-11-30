@@ -97,11 +97,18 @@ func (p *Provider) doSync(ctx context.Context, store entcollect.Store, pub entco
 		}
 
 		total += len(computers.Results)
+		if len(computers.Results) == 0 && total < computers.TotalCount {
+			// Stopping here would report the devices not read as deleted.
+			return fmt.Errorf("jamf: get computers page %d: no computers after %d of %d", page, total, computers.TotalCount)
+		}
 		if len(computers.Results) == 0 || total >= computers.TotalCount {
 			break
 		}
 	}
 
+	if err := ids.CheckNotEmptied(); err != nil {
+		return fmt.Errorf("jamf: devices: %w", err)
+	}
 	for _, udid := range ids.Missing() {
 		if err := pub(ctx, entcollect.Document{
 			ID:        udid,

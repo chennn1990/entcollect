@@ -27,6 +27,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 
 	"github.com/elastic/entcollect"
+	"github.com/elastic/entcollect/idset"
 	"github.com/elastic/entcollect/provider/okta"
 )
 
@@ -457,6 +458,58 @@ func TestFullSync_OAuth2TokenRetry(t *testing.T) {
 			}
 			if got := fs.tokenRequests.Load(); got != test.wantRequests {
 				t.Errorf("got %d token requests; want %d", got, test.wantRequests)
+			}
+		})
+	}
+}
+
+// TestFullSync_EmptiedFails checks that a full sync that finds no users or
+// no devices, after a sync that found some, fails without reporting any
+// deletion, including that of an entity of the other kind.
+func TestFullSync_EmptiedFails(t *testing.T) {
+	for _, kind := range []string{"users", "devices"} {
+		t.Run(kind, func(t *testing.T) {
+			fs := &fakeOktaServer{
+				users:    []okta.User{{ID: "u1", Status: "ACTIVE"}, {ID: "u2", Status: "ACTIVE"}},
+				devices:  []okta.Device{{ID: "d1", Status: "ACTIVE"}, {ID: "d2", Status: "ACTIVE"}},
+				devUsers: map[string][]okta.User{},
+			}
+			srv := httptest.NewTLSServer(fs.handler(t))
+			t.Cleanup(srv.Close)
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatalf("parse server URL: %v", err)
+			}
+			cfg := okta.DefaultConfig()
+			cfg.Domain = u.Host
+			cfg.Token = "test-token"
+			cfg.LimitFixed = intPtr(1000)
+			cfg.Dataset = "all"
+			p := okta.NewWithClient(cfg, srv.Client())
+			store := newMemStore()
+			collectDocs(t.Context(), t, p, store, true)
+
+			// Empty one kind, and remove one entity of the other.
+			if kind == "users" {
+				fs.users = nil
+				fs.devices = fs.devices[:1]
+			} else {
+				fs.devices = nil
+				fs.users = fs.users[:1]
+			}
+			var deleted []string
+			pub := func(_ context.Context, doc entcollect.Document) error {
+				if doc.Action == entcollect.ActionDeleted {
+					deleted = append(deleted, doc.ID)
+				}
+				return nil
+			}
+			err = p.FullSync(t.Context(), store, pub, slog.New(slog.DiscardHandler))
+			if !errors.Is(err, idset.ErrEmptied) {
+				t.Errorf("FullSync error = %v; want %v", err, idset.ErrEmptied)
+			}
+			if len(deleted) != 0 {
+				t.Errorf("deleted %v; want none", deleted)
 			}
 		})
 	}

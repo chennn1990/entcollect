@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/elastic/entcollect"
+	"github.com/elastic/entcollect/idset"
 	"github.com/elastic/entcollect/provider/jamf"
 )
 
@@ -155,6 +157,82 @@ func TestFullSync_AbsenceDeletion(t *testing.T) {
 	}
 	if ids["bbb"] != entcollect.ActionDeleted {
 		t.Errorf("bbb Action = %v; want ActionDeleted (absent from API)", ids["bbb"])
+	}
+}
+
+// TestFullSync_BadComputersResponse checks that a computers response that
+// is empty, lacks totalCount or holds an error without a status fails the
+// sync, and that no known device is reported deleted.
+func TestFullSync_BadComputersResponse(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{name: "empty_object", body: `{}`, wantErr: "no totalCount"},
+		{name: "no_total_count", body: `{"results":[{"udid":"aaa","isManaged":true}]}`, wantErr: "no totalCount"},
+		{name: "error_without_status", body: `{"errors":[{"code":"X","description":"broken"}]}`, wantErr: "jamf api error: X: broken"},
+		{name: "no_results", body: `{"totalCount":0,"results":[]}`, wantErr: idset.ErrEmptied.Error()},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			managed := boolPtr(true)
+			fs := &fakeServer{
+				computers: []jamf.Computer{
+					{UDID: strPtr("aaa"), Name: strPtr("host-a"), IsManaged: managed},
+					{UDID: strPtr("bbb"), Name: strPtr("host-b"), IsManaged: managed},
+				},
+			}
+			p, _, _ := newTestProvider(t, fs)
+			store := newMemStore()
+			collectDocs(t.Context(), t, p, store, true)
+
+			fs.rawComputers = test.body
+			var deleted []string
+			pub := func(_ context.Context, doc entcollect.Document) error {
+				if doc.Action == entcollect.ActionDeleted {
+					deleted = append(deleted, doc.ID)
+				}
+				return nil
+			}
+			err := p.FullSync(t.Context(), store, pub, slog.New(slog.NewTextHandler(newTestLogWriter(t), nil)))
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Errorf("FullSync error = %v; want one containing %q", err, test.wantErr)
+			}
+			if len(deleted) != 0 {
+				t.Errorf("deleted %v; want none", deleted)
+			}
+		})
+	}
+}
+
+// TestFullSync_EarlyEmptyPage checks that a page with no computers before
+// totalCount computers have been read fails the sync, and that the
+// computers not read are not reported deleted.
+func TestFullSync_EarlyEmptyPage(t *testing.T) {
+	managed := boolPtr(true)
+	fs := &fakeServer{pageSize: 2}
+	for _, id := range []string{"a", "b", "c", "d"} {
+		fs.computers = append(fs.computers, jamf.Computer{UDID: strPtr(id), Name: strPtr("host-" + id), IsManaged: managed})
+	}
+	p, _, _ := newTestProvider(t, fs)
+	store := newMemStore()
+	collectDocs(t.Context(), t, p, store, true)
+
+	// The second page comes back empty, although totalCount is 4.
+	fs.served = 2
+	var deleted []string
+	pub := func(_ context.Context, doc entcollect.Document) error {
+		if doc.Action == entcollect.ActionDeleted {
+			deleted = append(deleted, doc.ID)
+		}
+		return nil
+	}
+	err := p.FullSync(t.Context(), store, pub, slog.New(slog.NewTextHandler(newTestLogWriter(t), nil)))
+	if err == nil || !strings.Contains(err.Error(), "no computers after 2 of 4") {
+		t.Errorf("FullSync error = %v; want one about the empty page", err)
+	}
+	if len(deleted) != 0 {
+		t.Errorf("deleted %v; want none", deleted)
 	}
 }
 
@@ -380,6 +458,12 @@ type fakeServer struct {
 	computers []jamf.Computer
 	pageSize  int
 	requests  atomic.Int64
+
+	// rawComputers, if set, is the body of every computers response.
+	rawComputers string
+	// served, if positive, limits the computers returned to the first
+	// served, while totalCount still counts them all.
+	served int
 }
 
 func (fs *fakeServer) resetRequests()      { fs.requests.Store(0) }
@@ -407,8 +491,16 @@ func (fs *fakeServer) handler(tb testing.TB) http.Handler {
 
 	mux.HandleFunc("GET /api/preview/computers", func(w http.ResponseWriter, r *http.Request) {
 		fs.requests.Add(1)
+		if fs.rawComputers != "" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, fs.rawComputers)
+			return
+		}
 		all := fs.computers
 		total := len(all)
+		if fs.served > 0 {
+			all = all[:fs.served:fs.served]
+		}
 
 		page := 0
 		pageSize := len(all)
@@ -419,14 +511,8 @@ func (fs *fakeServer) handler(tb testing.TB) http.Handler {
 			pageSize, _ = strconv.Atoi(v)
 		}
 
-		start := page * pageSize
-		end := start + pageSize
-		if start > total {
-			start = total
-		}
-		if end > total {
-			end = total
-		}
+		start := min(page*pageSize, len(all))
+		end := min(start+pageSize, len(all))
 
 		resp := struct {
 			TotalCount int             `json:"totalCount"`

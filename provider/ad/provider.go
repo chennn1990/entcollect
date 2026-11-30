@@ -73,6 +73,23 @@ func New(cfg Config) (*Provider, error) {
 func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub entcollect.Publisher, log *slog.Logger) error {
 	now := time.Now().UTC()
 
+	// The ID set of each kind synced, in the order synced. Deletions are
+	// reported, and the sets and cursors saved, after every kind has been
+	// collected.
+	type kindSet struct {
+		name    string
+		kind    entcollect.EntityKind
+		idField string
+		ids     *idset.Set
+		// emptiable is whether the set can legitimately become empty.
+		emptiable bool
+		// cursor is the kind's cursor name for setCursor, and wc the
+		// latest whenChanged seen for the kind.
+		cursor string
+		wc     time.Time
+	}
+	var sets []kindSet
+
 	if p.cfg.wantUsers() {
 		users := idset.New(p.cfg.IDSetShards, idset.WithPrefix("ad.users."))
 		if err := users.Load(store); err != nil {
@@ -82,15 +99,7 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 		if err != nil {
 			return err
 		}
-		if err := p.emitDeletions(ctx, pub, users, entcollect.KindUser, "user.id", now); err != nil {
-			return err
-		}
-		if err := users.Save(store); err != nil {
-			return fmt.Errorf("ad: save users idset: %w", err)
-		}
-		if err := setCursor(store, "user", wc); err != nil {
-			return err
-		}
+		sets = append(sets, kindSet{"users", entcollect.KindUser, "user.id", users, false, "user", wc})
 	}
 
 	if p.cfg.wantDevices() {
@@ -102,15 +111,7 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 		if err != nil {
 			return err
 		}
-		if err := p.emitDeletions(ctx, pub, devices, entcollect.KindDevice, "device.id", now); err != nil {
-			return err
-		}
-		if err := devices.Save(store); err != nil {
-			return fmt.Errorf("ad: save devices idset: %w", err)
-		}
-		if err := setCursor(store, "device", wc); err != nil {
-			return err
-		}
+		sets = append(sets, kindSet{"devices", entcollect.KindDevice, "device.id", devices, false, "device", wc})
 	}
 
 	if p.cfg.IncludeEmptyGroups {
@@ -122,13 +123,28 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 		if err != nil {
 			return err
 		}
-		if err := p.emitDeletions(ctx, pub, groups, entcollect.KindGroup, "group.id", now); err != nil {
+		// The empty groups can all gain members in normal use.
+		sets = append(sets, kindSet{"groups", entcollect.KindGroup, "group.id", groups, true, "group", wc})
+	}
+
+	// Check every kind before reporting any deletions, so that a kind that
+	// came back empty stops them all.
+	for _, k := range sets {
+		if k.emptiable {
+			continue
+		}
+		if err := k.ids.CheckNotEmptied(); err != nil {
+			return fmt.Errorf("ad: %s: %w", k.name, err)
+		}
+	}
+	for _, k := range sets {
+		if err := p.emitDeletions(ctx, pub, k.ids, k.kind, k.idField, now); err != nil {
 			return err
 		}
-		if err := groups.Save(store); err != nil {
-			return fmt.Errorf("ad: save groups idset: %w", err)
+		if err := k.ids.Save(store); err != nil {
+			return fmt.Errorf("ad: save %s idset: %w", k.name, err)
 		}
-		if err := setCursor(store, "group", wc); err != nil {
+		if err := setCursor(store, k.cursor, k.wc); err != nil {
 			return err
 		}
 	}
