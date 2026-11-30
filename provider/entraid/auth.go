@@ -7,12 +7,16 @@ package entraid
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/elastic/entcollect/internal/httpretry"
 )
 
 const tokenGrace = 30 * time.Second
@@ -58,8 +62,11 @@ func (ts *tokenSource) Reset() {
 	ts.mu.Unlock()
 }
 
-// Token returns a valid access token, refreshing it if expired.
-func (ts *tokenSource) Token(ctx context.Context) (string, error) {
+// Token returns a valid access token, refreshing it if expired. A token
+// request that fails for a reason that may be transient is retried (see
+// httpretry), and the retries are logged to log. Concurrent callers wait
+// for the retries to finish.
+func (ts *tokenSource) Token(ctx context.Context, log *slog.Logger) (string, error) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 
@@ -67,36 +74,39 @@ func (ts *tokenSource) Token(ctx context.Context) (string, error) {
 		return ts.token, nil
 	}
 
-	data := url.Values{
+	body := url.Values{
 		"client_id":     {ts.clientID},
 		"scope":         {strings.Join(ts.scopes, " ")},
 		"client_secret": {ts.clientSecret},
 		"grant_type":    {"client_credentials"},
-	}
+	}.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.tokenURL, strings.NewReader(data.Encode()))
-	if err != nil {
-		return "", fmt.Errorf("create token request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	resp, err := ts.client.Do(req)
+	resp, err := httpretry.Do(ctx, retryPolicy, log.With("url", ts.tokenURL), func(ctx context.Context) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.tokenURL, strings.NewReader(body))
+		if err != nil {
+			return nil, httpretry.Permanent(fmt.Errorf("create token request: %w", err))
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return ts.client.Do(req)
+	})
 	if err != nil {
 		return "", fmt.Errorf("token request failed: %w", err)
 	}
-	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		var errResp authErrorResponse
-		if err := json.NewDecoder(resp.Body).Decode(&errResp); err == nil && errResp.Error != "" {
+		if err := json.Unmarshal(resp.Body, &errResp); err == nil && errResp.Error != "" {
 			return "", fmt.Errorf("token exchange failed: %s: %s", errResp.Error, errResp.Description)
 		}
 		return "", fmt.Errorf("token exchange failed: HTTP %d", resp.StatusCode)
 	}
 
 	var tok authTokenResponse
-	if err := json.NewDecoder(resp.Body).Decode(&tok); err != nil {
+	if err := json.Unmarshal(resp.Body, &tok); err != nil {
 		return "", fmt.Errorf("decode token response: %w", err)
+	}
+	if tok.AccessToken == "" {
+		return "", errors.New("token response has no access_token")
 	}
 
 	ts.token = tok.AccessToken

@@ -9,27 +9,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/elastic/entcollect/internal/httpretry"
 )
 
 const (
-	maxRetryAttempts = 5
-	retryBaseDelay   = time.Second
-	retryMaxDelay    = 30 * time.Second
-
 	odataTypeUser   = "#microsoft.graph.user"
 	odataTypeGroup  = "#microsoft.graph.group"
 	odataTypeDevice = "#microsoft.graph.device"
 )
 
-// ErrDeltaExpired is returned when a stored delta link has expired
-// and the API returns 400 or 410. Callers should clear the delta
-// link and retry with a full query.
+// ErrDeltaExpired is returned when the API reports that a stored delta
+// link can no longer be used: a 410 response, or a 4xx response with the
+// error code syncStateNotFound, syncStateInvalid or resyncRequired.
+// Callers should clear the delta link and retry with a full query.
 var ErrDeltaExpired = errors.New("delta link expired")
 
 // Group is an EntraID directory group.
@@ -182,7 +179,7 @@ func (g *graphClient) getGroups(ctx context.Context, selectFields []string) ([]G
 	fetchURL := startURL
 	for {
 		var resp deltaResponse[Group]
-		if err := g.doJSON(ctx, fetchURL, &resp); err != nil {
+		if err := g.doJSON(ctx, fetchURL, nil, &resp); err != nil {
 			return nil, fmt.Errorf("fetch groups: %w", err)
 		}
 		all = append(all, resp.Value...)
@@ -203,7 +200,7 @@ func (g *graphClient) getGroupMembers(ctx context.Context, groupID string) ([]Me
 	fetchURL := startURL
 	for {
 		var resp deltaResponse[Member]
-		if err := g.doJSON(ctx, fetchURL, &resp); err != nil {
+		if err := g.doJSON(ctx, fetchURL, nil, &resp); err != nil {
 			if fetchURL != startURL && errors.Is(err, errNotFound) {
 				return nil, fmt.Errorf("fetch members for group %s after %d members: %w: %w", groupID, len(all), errLaterPageNotFound, err)
 			}
@@ -226,13 +223,14 @@ func (g *graphClient) getGroupMembers(ctx context.Context, groupID string) ([]Me
 var errLaterPageNotFound = errors.New("later page not found")
 
 // getDeviceRegistered fetches registered owners or users for a device.
-func (g *graphClient) getDeviceRegistered(ctx context.Context, deviceID, relation string) ([]map[string]any, error) {
+// Retries of its requests are limited by budget.
+func (g *graphClient) getDeviceRegistered(ctx context.Context, deviceID, relation string, budget *httpretry.Budget) ([]map[string]any, error) {
 	startURL := g.baseURL + "/devices/" + deviceID + "/" + relation
 	var all []map[string]any
 	fetchURL := startURL
 	for {
 		var resp deltaResponse[map[string]any]
-		if err := g.doJSON(ctx, fetchURL, &resp); err != nil {
+		if err := g.doJSON(ctx, fetchURL, budget, &resp); err != nil {
 			return nil, fmt.Errorf("fetch %s for device %s: %w", relation, deviceID, err)
 		}
 		all = append(all, resp.Value...)
@@ -258,7 +256,7 @@ func (g *graphClient) getMFADetails(ctx context.Context) (map[string]*MFADetails
 	fetchURL := startURL
 	for {
 		var resp deltaResponse[mfaEntry]
-		if err := g.doJSON(ctx, fetchURL, &resp); err != nil {
+		if err := g.doJSON(ctx, fetchURL, nil, &resp); err != nil {
 			return nil, fmt.Errorf("fetch MFA details: %w", err)
 		}
 		for _, e := range resp.Value {
@@ -289,7 +287,7 @@ func (g *graphClient) getSignInActivity(ctx context.Context) (map[string]*SignIn
 	fetchURL := startURL
 	for {
 		var resp deltaResponse[signInEntry]
-		if err := g.doJSON(ctx, fetchURL, &resp); err != nil {
+		if err := g.doJSON(ctx, fetchURL, nil, &resp); err != nil {
 			return nil, fmt.Errorf("fetch sign-in activity: %w", err)
 		}
 		for _, e := range resp.Value {
@@ -309,14 +307,14 @@ func (g *graphClient) getSignInActivity(ctx context.Context) (map[string]*SignIn
 
 // fetchDelta is the generic delta pagination loop. It follows
 // @odata.nextLink pages until @odata.deltaLink appears, collecting
-// all values. Returns ErrDeltaExpired if the API rejects the delta
-// link with 400 or 410.
+// all values. Returns ErrDeltaExpired if the API reports that the delta
+// link can no longer be used (see ErrDeltaExpired).
 func fetchDelta[T any](ctx context.Context, g *graphClient, startURL, entity string) ([]T, string, error) {
 	var all []T
 	fetchURL := startURL
 	for {
 		var resp deltaResponse[T]
-		if err := g.doJSON(ctx, fetchURL, &resp); err != nil {
+		if err := g.doJSON(ctx, fetchURL, nil, &resp); err != nil {
 			if errors.Is(err, ErrDeltaExpired) {
 				return nil, "", ErrDeltaExpired
 			}
@@ -337,94 +335,57 @@ func fetchDelta[T any](ctx context.Context, g *graphClient, startURL, entity str
 }
 
 // doJSON executes a GET request with auth, retry, and JSON decoding.
-func (g *graphClient) doJSON(ctx context.Context, reqURL string, dst any) error {
-	body, err := g.doRequest(ctx, reqURL)
+// Retries are limited by budget, if it is not nil.
+func (g *graphClient) doJSON(ctx context.Context, reqURL string, budget *httpretry.Budget, dst any) error {
+	body, err := g.doRequest(ctx, reqURL, budget)
 	if err != nil {
 		return err
 	}
 	return json.Unmarshal(body, dst)
 }
 
-// doRequest performs an authenticated GET with exponential backoff
-// and 429/Retry-After handling. Returns the raw response body.
-func (g *graphClient) doRequest(ctx context.Context, reqURL string) ([]byte, error) {
-	for attempt := range maxRetryAttempts {
-		if attempt > 0 {
-			d := retryDelay(attempt)
-			g.log.Warn("retrying request", "retry", attempt, "max", maxRetryAttempts, "backoff", d, "url", reqURL)
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(d):
+// doRequest performs an authenticated GET, retrying transient failures
+// with exponential backoff (see httpretry): transport errors including
+// client timeouts, 5xx and 429 responses, and empty or unreadable bodies.
+// After a 401 response it gets a new token and tries once more. Retries are
+// limited by budget, if it is not nil. It returns the raw response body.
+func (g *graphClient) doRequest(ctx context.Context, reqURL string, budget *httpretry.Budget) ([]byte, error) {
+	log := g.log.With("url", reqURL)
+	policy := retryPolicy
+	policy.Budget = budget
+	for retried := false; ; retried = true {
+		resp, err := httpretry.Do(ctx, policy, log, func(ctx context.Context) (*http.Response, error) {
+			// The token request is retried on its own.
+			token, err := g.token(ctx)
+			if err != nil {
+				return nil, httpretry.Permanent(fmt.Errorf("get bearer token: %w", err))
 			}
-		}
-
-		token, err := g.token(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("get bearer token: %w", err)
-		}
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+			if err != nil {
+				return nil, httpretry.Permanent(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("Accept", "application/json")
+			return g.client.Do(req)
+		})
 		if err != nil {
 			return nil, err
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Accept", "application/json")
-
-		resp, err := g.client.Do(req)
-		if err != nil {
-			if isContextErr(err) {
-				return nil, err
-			}
-			g.log.Warn("request failed", "error", err, "url", reqURL)
-			continue
-		}
-
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			return nil, fmt.Errorf("read response body: %w", err)
 		}
 
 		switch {
 		case resp.StatusCode == http.StatusOK:
-			return body, nil
-
-		case resp.StatusCode == http.StatusTooManyRequests:
-			wait := retryDelay(attempt + 1)
-			if ra := resp.Header.Get("Retry-After"); ra != "" {
-				if secs, err := strconv.Atoi(ra); err == nil {
-					wait = time.Duration(secs) * time.Second
-				}
-			}
-			g.log.Warn("rate limited", "retry_after", wait, "url", reqURL)
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(wait):
-			}
-			continue
-
-		case resp.StatusCode == http.StatusUnauthorized:
-			g.log.Warn("unauthorized, resetting token", "url", reqURL)
+			return resp.Body, nil
+		case resp.StatusCode == http.StatusUnauthorized && !retried:
+			log.Warn("unauthorized, resetting token")
 			g.resetToken()
-			continue
-
-		case resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusGone:
+		case deltaExpired(resp.StatusCode, resp.Body):
 			return nil, ErrDeltaExpired
-
-		case resp.StatusCode >= 500:
-			g.log.Warn("server error", "status", resp.StatusCode, "url", reqURL)
-			continue
-
 		case resp.StatusCode == http.StatusNotFound:
-			return nil, fmt.Errorf("%w: %s", errNotFound, string(body))
-
+			return nil, fmt.Errorf("%w: %s", errNotFound, string(resp.Body))
 		default:
-			return nil, fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(body))
+			return nil, fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(resp.Body))
 		}
 	}
-	return nil, fmt.Errorf("all %d attempts failed for %s", maxRetryAttempts, reqURL)
 }
 
 // errNotFound is wrapped by the error doRequest returns for a 404 response,
@@ -432,10 +393,43 @@ func (g *graphClient) doRequest(ctx context.Context, reqURL string) ([]byte, err
 // 404 is not retried.
 var errNotFound = errors.New("unexpected status 404")
 
-func retryDelay(attempt int) time.Duration {
-	return min(time.Duration(1<<uint(attempt-1))*retryBaseDelay, retryMaxDelay)
+// retryPolicy is the retry policy for Graph API and token requests. It is
+// a variable so tests can shorten it.
+var retryPolicy = httpretry.Policy{
+	Attempts:  5,
+	BaseDelay: time.Second,
+	MaxDelay:  30 * time.Second,
 }
 
-func isContextErr(err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+// deltaExpired reports whether a response with the given status and body
+// says that a delta link can no longer be used. Graph
+// returns 410 for a reset of the sync state, and a 4xx with an error code
+// such as syncStateNotFound for an expired one. The code may be in a
+// nested innerError.
+func deltaExpired(status int, body []byte) bool {
+	if status == http.StatusGone {
+		return true
+	}
+	if status < 400 || status >= 500 {
+		return false
+	}
+	var resp struct {
+		Error *graphError `json:"error"`
+	}
+	if json.Unmarshal(body, &resp) != nil {
+		return false
+	}
+	for e := resp.Error; e != nil; e = e.InnerError {
+		switch e.Code {
+		case "syncStateNotFound", "syncStateInvalid", "resyncRequired":
+			return true
+		}
+	}
+	return false
+}
+
+// graphError is a Graph API error object.
+type graphError struct {
+	Code       string      `json:"code"`
+	InnerError *graphError `json:"innerError"`
 }

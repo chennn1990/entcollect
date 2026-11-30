@@ -5,8 +5,8 @@
 package entraid
 
 import (
-	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -41,9 +41,9 @@ func TestTokenSource_Caching(t *testing.T) {
 	}
 	ts := newTokenSource(cfg, srv.Client())
 
-	ctx := context.Background()
+	ctx := t.Context()
 
-	tok1, err := ts.Token(ctx)
+	tok1, err := ts.Token(ctx, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatalf("first token call: %v", err)
 	}
@@ -51,7 +51,7 @@ func TestTokenSource_Caching(t *testing.T) {
 		t.Errorf("first token = %q; want tok-abc", tok1)
 	}
 
-	tok2, err := ts.Token(ctx)
+	tok2, err := ts.Token(ctx, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatalf("second token call: %v", err)
 	}
@@ -90,9 +90,9 @@ func TestTokenSource_RefreshOnExpiry(t *testing.T) {
 		LoginScopes:   []string{"https://graph.microsoft.com/.default"},
 	}
 	ts := newTokenSource(cfg, srv.Client())
-	ctx := context.Background()
+	ctx := t.Context()
 
-	tok1, err := ts.Token(ctx)
+	tok1, err := ts.Token(ctx, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatalf("first token call: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestTokenSource_RefreshOnExpiry(t *testing.T) {
 		t.Errorf("first token = %q; want tok-first", tok1)
 	}
 
-	tok2, err := ts.Token(ctx)
+	tok2, err := ts.Token(ctx, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatalf("second token call after expiry: %v", err)
 	}
@@ -132,11 +132,33 @@ func TestTokenSource_Error(t *testing.T) {
 	}
 	ts := newTokenSource(cfg, srv.Client())
 
-	_, err := ts.Token(context.Background())
+	_, err := ts.Token(t.Context(), slog.New(slog.DiscardHandler))
 	if err == nil {
 		t.Fatal("expected error for bad credentials")
 	}
 	if !strings.Contains(err.Error(), "invalid_client") {
 		t.Errorf("error = %v; want to contain invalid_client", err)
+	}
+}
+
+// TestTokenSource_EmptyToken checks that a token response with no access
+// token is an error, and is not cached.
+func TestTokenSource_EmptyToken(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode(authTokenResponse{TokenType: "Bearer", ExpiresIn: 3600})
+	}))
+	defer srv.Close()
+	ts := newTokenSource(Config{TenantID: "t", ClientID: "c", ClientSecret: "s", LoginEndpoint: srv.URL}, srv.Client())
+
+	for range 2 {
+		_, err := ts.Token(t.Context(), slog.New(slog.DiscardHandler))
+		if err == nil || !strings.Contains(err.Error(), "no access_token") {
+			t.Errorf("Token error = %v; want one about the missing access_token", err)
+		}
+	}
+	if n := calls.Load(); n != 2 {
+		t.Errorf("HTTP calls = %d; want 2 (nothing cached)", n)
 	}
 }

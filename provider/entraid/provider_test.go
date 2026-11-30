@@ -1200,6 +1200,10 @@ func startGraph(tb testing.TB, opts testGraphOpts) (*httptest.Server, Config, *r
 	mux := testGraphMux(tb, opts, &srvURL)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rc.count.Add(1)
+		if code, ok := opts.pathStatus[r.URL.Path]; ok {
+			http.Error(w, http.StatusText(code), code)
+			return
+		}
 		mux.ServeHTTP(w, r)
 	})
 	srv := httptest.NewServer(handler)
@@ -1257,6 +1261,8 @@ type testGraphOpts struct {
 	// groupLaterPageStatus holds the status code of the second page of
 	// members for a group. The first page succeeds and links to it.
 	groupLaterPageStatus map[string]int
+	// pathStatus holds the status code of every request for a URL path.
+	pathStatus map[string]int
 
 	deviceOwners map[string][]map[string]any
 	deviceUsers  map[string][]map[string]any

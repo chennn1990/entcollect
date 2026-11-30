@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/elastic/entcollect"
+	"github.com/elastic/entcollect/internal/httpretry"
 )
 
 const (
@@ -46,6 +47,11 @@ type Provider struct {
 	cfg    Config
 	client *http.Client
 	ts     *tokenSource
+
+	// ownershipBudget limits retries of per-device ownership requests. A
+	// failed ownership request is skipped, so when the endpoint keeps
+	// failing, retrying every device would only slow the sync down.
+	ownershipBudget *httpretry.Budget
 }
 
 var _ entcollect.Provider = (*Provider)(nil)
@@ -58,11 +64,19 @@ func New(cfg Config) *Provider {
 // NewWithClient returns a Provider using the given HTTP client.
 func NewWithClient(cfg Config, client *http.Client) *Provider {
 	return &Provider{
-		cfg:    cfg,
-		client: client,
-		ts:     newTokenSource(cfg, client),
+		cfg:             cfg,
+		client:          client,
+		ts:              newTokenSource(cfg, client),
+		ownershipBudget: httpretry.NewBudget(ownershipRetryLimit, ownershipRetryWindow),
 	}
 }
+
+// Per-device ownership requests may be retried at most ownershipRetryLimit
+// times within any ownershipRetryWindow, across all devices.
+const (
+	ownershipRetryLimit  = 20
+	ownershipRetryWindow = 5 * time.Minute
+)
 
 // FullSync enumerates all entities from EntraID, builds the transitive
 // group graph, and emits a document for each entity. Stored delta URLs
@@ -98,7 +112,7 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 		log.Info("fetched devices", "count", len(devices))
 	}
 
-	var skipped skippedGroups
+	var skipped skippedData
 	mg, err := p.buildGraph(ctx, gc, &skipped)
 	if err != nil {
 		return fmt.Errorf("entraid: build membership graph: %w", err)
@@ -109,7 +123,11 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 	if p.cfg.wantMFA() && len(users) > 0 {
 		mfa, err = gc.getMFADetails(ctx)
 		if err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("entraid: MFA enrichment: %w", err)
+			}
 			log.Warn("MFA enrichment failed, continuing without MFA data", "error", err)
+			skipped.add("MFA details", err)
 		}
 	}
 
@@ -117,7 +135,11 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 	if p.cfg.wantSignInActivity() && len(users) > 0 {
 		signIn, err = gc.getSignInActivity(ctx)
 		if err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("entraid: sign-in activity enrichment: %w", err)
+			}
 			log.Warn("sign-in activity enrichment failed, continuing without sign-in data", "error", err)
+			skipped.add("sign-in activity", err)
 		}
 	}
 
@@ -170,7 +192,10 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 		}
 		if !d.removed {
 			if err := p.enrichDeviceOwnership(ctx, gc, d.id, fields); err != nil {
-				log.Warn("device ownership enrichment failed", "device", d.id, "error", err)
+				if ctx.Err() != nil {
+					return fmt.Errorf("entraid: ownership of device %s: %w", d.id, err)
+				}
+				recordOwnershipFailure(log, &skipped, d.id, err)
 			}
 		}
 		if err := pub(ctx, entcollect.Document{
@@ -260,7 +285,7 @@ func (p *Provider) IncrementalSync(ctx context.Context, store entcollect.Store, 
 		return nil
 	}
 
-	var skipped skippedGroups
+	var skipped skippedData
 	mg, err := p.buildGraph(ctx, gc, &skipped)
 	if err != nil {
 		return fmt.Errorf("entraid: build membership graph: %w", err)
@@ -271,7 +296,11 @@ func (p *Provider) IncrementalSync(ctx context.Context, store entcollect.Store, 
 	if p.cfg.wantMFA() && len(users) > 0 {
 		mfa, err = gc.getMFADetails(ctx)
 		if err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("entraid: MFA enrichment: %w", err)
+			}
 			log.Warn("MFA enrichment failed, continuing without MFA data", "error", err)
+			skipped.add("MFA details", err)
 		}
 	}
 
@@ -279,7 +308,11 @@ func (p *Provider) IncrementalSync(ctx context.Context, store entcollect.Store, 
 	if p.cfg.wantSignInActivity() && len(users) > 0 {
 		signIn, err = gc.getSignInActivity(ctx)
 		if err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("entraid: sign-in activity enrichment: %w", err)
+			}
 			log.Warn("sign-in activity enrichment failed, continuing without sign-in data", "error", err)
+			skipped.add("sign-in activity", err)
 		}
 	}
 
@@ -332,7 +365,10 @@ func (p *Provider) IncrementalSync(ctx context.Context, store entcollect.Store, 
 		}
 		if !d.removed {
 			if err := p.enrichDeviceOwnership(ctx, gc, d.id, fields); err != nil {
-				log.Warn("device ownership enrichment failed", "device", d.id, "error", err)
+				if ctx.Err() != nil {
+					return fmt.Errorf("entraid: ownership of device %s: %w", d.id, err)
+				}
+				recordOwnershipFailure(log, &skipped, d.id, err)
 			}
 		}
 		if err := pub(ctx, entcollect.Document{
@@ -362,8 +398,10 @@ func (p *Provider) IncrementalSync(ctx context.Context, store entcollect.Store, 
 
 func (p *Provider) newGraphClient(log *slog.Logger) *graphClient {
 	return &graphClient{
-		baseURL:    p.cfg.APIEndpoint,
-		token:      p.ts.Token,
+		baseURL: p.cfg.APIEndpoint,
+		token: func(ctx context.Context) (string, error) {
+			return p.ts.Token(ctx, log)
+		},
 		resetToken: p.ts.Reset,
 		client:     p.client,
 		log:        log,
@@ -373,7 +411,7 @@ func (p *Provider) newGraphClient(log *slog.Logger) *graphClient {
 // buildGraph builds the group membership graph. A group that may still
 // exist but whose members could not be fetched is left out and recorded in
 // skipped.
-func (p *Provider) buildGraph(ctx context.Context, gc *graphClient, skipped *skippedGroups) (membershipGraph, error) {
+func (p *Provider) buildGraph(ctx context.Context, gc *graphClient, skipped *skippedData) (membershipGraph, error) {
 	groups, err := gc.getGroups(ctx, p.cfg.SelectGroups)
 	if err != nil {
 		return nil, err
@@ -395,7 +433,7 @@ func (p *Provider) buildGraph(ctx context.Context, gc *graphClient, skipped *ski
 		switch {
 		case errors.Is(err, errLaterPageNotFound):
 			gc.log.Warn("group members incomplete, skipping group", slog.String("group", g.ID), slog.String("displayName", g.DisplayName), slog.Any("error", err))
-			skipped.add(g.ID, err)
+			skipped.add("group "+g.ID, err)
 			continue
 		case errors.Is(err, errNotFound) && g.CreatedDateTime.IsZero():
 			// The group's age is unknown because createdDateTime was
@@ -408,7 +446,7 @@ func (p *Provider) buildGraph(ctx context.Context, gc *graphClient, skipped *ski
 			// Graph returns 404 for a new group until it has
 			// replicated, as it does for a deleted group.
 			gc.log.Warn("group not found, it may be new and not yet replicated, skipping group", slog.String("group", g.ID), slog.String("displayName", g.DisplayName), slog.Time("created", g.CreatedDateTime))
-			skipped.add(g.ID, err)
+			skipped.add("group "+g.ID, err)
 			continue
 		case errors.Is(err, errNotFound):
 			gc.log.Info("group deleted during sync, skipping", slog.String("group", g.ID), slog.String("displayName", g.DisplayName))
@@ -431,27 +469,30 @@ func (p *Provider) buildGraph(ctx context.Context, gc *graphClient, skipped *ski
 // minutes.
 const recentGroupAge = time.Hour
 
-// skippedGroups records groups that were left out of the membership graph
-// although they may still exist.
-type skippedGroups struct {
+// skippedData records data that could not be collected although it may
+// still exist: groups left out of the membership graph, and failed
+// enrichment.
+type skippedData struct {
 	n     int
 	first error
 }
 
-func (s *skippedGroups) add(groupID string, err error) {
+// add records that what, for example "group 123" or "MFA details", was
+// not collected because of err.
+func (s *skippedData) add(what string, err error) {
 	if s.n == 0 {
-		s.first = fmt.Errorf("group %s: %w", groupID, err)
+		s.first = fmt.Errorf("%s: %w", what, err)
 	}
 	s.n++
 }
 
-// err returns an *entcollect.IncompleteError describing the skipped
-// groups, or nil if there were none.
-func (s *skippedGroups) err() error {
+// err returns an *entcollect.IncompleteError describing the skipped data,
+// or nil if there was none.
+func (s *skippedData) err() error {
 	if s.n == 0 {
 		return nil
 	}
-	return &entcollect.IncompleteError{Err: fmt.Errorf("entraid: %d groups that may still exist were skipped; first: %w", s.n, s.first)}
+	return &entcollect.IncompleteError{Err: fmt.Errorf("entraid: %d items could not be collected and were skipped; first: %w", s.n, s.first)}
 }
 
 // userAzureAD returns the azure_ad field of the document for u: its
@@ -477,7 +518,7 @@ func userAzureAD(u userEntry, mfa map[string]*MFADetails, signIn map[string]*Sig
 }
 
 func (p *Provider) enrichDeviceOwnership(ctx context.Context, gc *graphClient, deviceID string, fields map[string]any) error {
-	owners, err := gc.getDeviceRegistered(ctx, deviceID, "registeredOwners")
+	owners, err := gc.getDeviceRegistered(ctx, deviceID, "registeredOwners", p.ownershipBudget)
 	if err != nil {
 		return fmt.Errorf("registered owners: %w", err)
 	}
@@ -485,7 +526,7 @@ func (p *Provider) enrichDeviceOwnership(ctx context.Context, gc *graphClient, d
 		fields["device.registered_owners"] = owners
 	}
 
-	users, err := gc.getDeviceRegistered(ctx, deviceID, "registeredUsers")
+	users, err := gc.getDeviceRegistered(ctx, deviceID, "registeredUsers", p.ownershipBudget)
 	if err != nil {
 		return fmt.Errorf("registered users: %w", err)
 	}
@@ -494,6 +535,18 @@ func (p *Provider) enrichDeviceOwnership(ctx context.Context, gc *graphClient, d
 	}
 
 	return nil
+}
+
+// recordOwnershipFailure logs a failure to enrich device deviceID with its
+// owners and users, and records it in skipped. A 404 means the device was
+// deleted after it was listed, so it is not recorded.
+func recordOwnershipFailure(log *slog.Logger, skipped *skippedData, deviceID string, err error) {
+	if errors.Is(err, errNotFound) {
+		log.Info("device deleted during sync, skipping ownership enrichment", "device", deviceID)
+		return
+	}
+	log.Warn("device ownership enrichment failed", "device", deviceID, "error", err)
+	skipped.add("ownership of device "+deviceID, err)
 }
 
 func loadDeltaLink(store entcollect.Store, key string) (string, error) {

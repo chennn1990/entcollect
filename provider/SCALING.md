@@ -44,7 +44,7 @@ numbers.
 | 10000 | 1000 | flat | incremental Δ=1 | 10003 | 97 | 748 | 7624 | 1222 | CI |
 | 10000 | 1000 | flat | full sync | 10004 | 97 | 748 | 7624 | 1212 | CI |
 | 10 | 100 | flat | full sync (throttled) | 13 | — | — | — | 8 | manual |
-| 100 | 100 | flat | full sync (throttled) | 105 | — | — | — | 4029 | manual |
+| 100 | 100 | flat | full sync (throttled) | 105 | — | — | — | 2030 | manual |
 
 ### Delta cardinality (fixed G=1000, varying Δ)
 
@@ -144,10 +144,13 @@ Synthetic throttle policy: 429 + Retry-After: 1s every 50 requests.
 | Groups | Total requests | Throttle hits | Wall-clock (s) | Throttle wait (s) |
 |--------|---------------|---------------|----------------|-------------------|
 | 10 | 13 | 0 | 0.008 | 0 |
-| 100 | 105 | 2 | 4.0 | 2 |
+| 100 | 105 | 2 | 2.0 | 2 |
 
-At 1000 groups (~1003 requests), expect ~20 throttle hits × 1s = ~20s
-additional wait. This is additive to the baseline API call time.
+A throttled request waits only as long as its Retry-After header asks
+before it is retried (see internal/httpretry), so the wall-clock time
+added is the throttle wait. At 1000 groups (~1003 requests), expect ~20
+throttle hits × 1s = ~20s additional wait. This is additive to the
+baseline API call time.
 
 ### End-to-end sanity check
 
