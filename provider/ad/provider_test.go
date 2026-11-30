@@ -6,6 +6,7 @@ package ad_test
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -486,6 +487,11 @@ func TestConfigValidation(t *testing.T) {
 		{"bad sync interval", func(c *ad.Config) { c.SyncInterval = 0 }, "sync_interval must be positive"},
 		{"bad update interval", func(c *ad.Config) { c.UpdateInterval = 0 }, "update_interval must be positive"},
 		{"sync <= update", func(c *ad.Config) { c.SyncInterval = time.Minute; c.UpdateInterval = time.Minute }, "sync_interval must be greater"},
+		{"tls_with_ldap", func(c *ad.Config) { c.TLS = &tls.Config{} }, "ad_url does not use ldaps://"},
+		{"tls_with_ldaps", func(c *ad.Config) { c.URL = "ldaps://localhost"; c.TLS = &tls.Config{} }, ""},
+		{"ldaps_without_tls", func(c *ad.Config) { c.URL = "ldaps://localhost" }, ""},
+		{"tls_with_upper_case_ldaps", func(c *ad.Config) { c.URL = "LDAPS://localhost"; c.TLS = &tls.Config{} }, ""},
+		{"tls_with_bad_url", func(c *ad.Config) { c.URL = "ldaps://[::1"; c.TLS = &tls.Config{} }, "invalid ad_url"},
 	}
 
 	for _, test := range tests {
