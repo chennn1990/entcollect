@@ -6,19 +6,25 @@ package okta_test
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/go-jose/go-jose/v4"
 
 	"github.com/elastic/entcollect"
 	"github.com/elastic/entcollect/provider/okta"
@@ -360,6 +366,99 @@ func TestFullSync_DeviceDeletion(t *testing.T) {
 	}
 	if ids["d2"] != entcollect.ActionDeleted {
 		t.Errorf("d2 Action = %v; want ActionDeleted", ids["d2"])
+	}
+}
+
+// TestFullSync_OAuth2TokenRetry checks that a failed request for the OAuth2
+// token, including the first one, is retried when the failure may be
+// transient, and fails the sync at once when the token endpoint rejects
+// the credentials.
+func TestFullSync_OAuth2TokenRetry(t *testing.T) {
+	okta.SetFastRetry(t)
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	jwk, err := jose.JSONWebKey{Key: priv, KeyID: "test", Algorithm: "RS256", Use: "sig"}.MarshalJSON()
+	if err != nil {
+		t.Fatalf("marshal JWK: %v", err)
+	}
+	publicJWK, err := jose.JSONWebKey{Key: &priv.PublicKey, KeyID: "test", Algorithm: "RS256", Use: "sig"}.MarshalJSON()
+	if err != nil {
+		t.Fatalf("marshal public JWK: %v", err)
+	}
+
+	for _, test := range []struct {
+		name         string
+		jwk          json.RawMessage // nil for a client secret
+		tokenStatus  []int
+		tokenReset   bool
+		wantErr      string
+		wantRequests int64
+	}{
+		{name: "jwk_transient", jwk: jwk, tokenStatus: []int{http.StatusServiceUnavailable, http.StatusServiceUnavailable}, wantRequests: 3},
+		// The first 429 gives a rate limit reset, so the retry after it
+		// waits and is not counted as an attempt. Without that, the five
+		// 429s would use up all five attempts.
+		{name: "jwk_too_many_requests", jwk: jwk, tokenStatus: slices.Repeat([]int{http.StatusTooManyRequests}, 5), tokenReset: true, wantRequests: 6},
+		// The second 401 would make a wrong retry fail too, so only the
+		// request count shows it.
+		{name: "jwk_rejected", jwk: jwk, tokenStatus: []int{http.StatusUnauthorized, http.StatusUnauthorized}, wantErr: "exchange JWT for bearer token", wantRequests: 1},
+		{name: "jwk_unusable", jwk: publicJWK, wantErr: "auth: generate JWT", wantRequests: 0},
+		{name: "secret_transient", tokenStatus: []int{http.StatusServiceUnavailable}, wantRequests: 2},
+		{name: "secret_too_many_requests", tokenStatus: []int{http.StatusTooManyRequests}, wantRequests: 2},
+		{name: "secret_rejected", tokenStatus: []int{http.StatusUnauthorized, http.StatusUnauthorized}, wantErr: "token exchange failed: HTTP 401", wantRequests: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fs := &fakeOktaServer{
+				users:       []okta.User{{ID: "u1", Status: "ACTIVE"}},
+				devUsers:    map[string][]okta.User{},
+				tokenStatus: test.tokenStatus,
+				tokenReset:  test.tokenReset,
+				onRequest: func(r *http.Request) {
+					if r.URL.Path == "/oauth2/v1/token" {
+						return
+					}
+					const want = "Bearer test-access-token"
+					if got := r.Header.Get("Authorization"); got != want {
+						t.Errorf("%s request Authorization = %q; want %q", r.URL.Path, got, want)
+					}
+				},
+			}
+			srv := httptest.NewTLSServer(fs.handler(t))
+			t.Cleanup(srv.Close)
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatalf("parse server URL: %v", err)
+			}
+			cfg := okta.DefaultConfig()
+			cfg.Domain = u.Host
+			cfg.LimitFixed = intPtr(1000)
+			cfg.Dataset = "users"
+			cfg.OAuth2 = &okta.OAuth2Config{
+				ClientID: "client",
+				TokenURL: srv.URL + "/oauth2/v1/token",
+				Scopes:   []string{"okta.users.read"},
+			}
+			if test.jwk != nil {
+				cfg.OAuth2.JWK = test.jwk
+			} else {
+				cfg.OAuth2.ClientSecret = "secret"
+			}
+			p := okta.NewWithClient(cfg, srv.Client())
+
+			pub := func(context.Context, entcollect.Document) error { return nil }
+			err = p.FullSync(t.Context(), newMemStore(), pub, slog.New(slog.DiscardHandler))
+			switch {
+			case test.wantErr == "" && err != nil:
+				t.Errorf("FullSync error = %v; want none", err)
+			case test.wantErr != "" && (err == nil || !strings.Contains(err.Error(), test.wantErr)):
+				t.Errorf("FullSync error = %v; want one containing %q", err, test.wantErr)
+			}
+			if got := fs.tokenRequests.Load(); got != test.wantRequests {
+				t.Errorf("got %d token requests; want %d", got, test.wantRequests)
+			}
+		})
 	}
 }
 
@@ -1149,6 +1248,14 @@ type fakeOktaServer struct {
 	fail      map[string]int               // URL path → HTTP status to return
 	onRequest func(r *http.Request)        // optional hook, called before dispatch
 	requests  atomic.Int64
+
+	// tokenStatus holds the status codes of the first token requests to
+	// the OAuth2 token endpoint. Later token requests succeed. If
+	// tokenReset is set and the first is a 429, it gives a rate limit
+	// reset one second ahead.
+	tokenStatus   []int
+	tokenReset    bool
+	tokenRequests atomic.Int64
 }
 
 func (fs *fakeOktaServer) resetRequests()      { fs.requests.Store(0) }
@@ -1157,6 +1264,22 @@ func (fs *fakeOktaServer) requestCount() int64 { return fs.requests.Load() }
 func (fs *fakeOktaServer) handler(tb testing.TB) http.Handler {
 	tb.Helper()
 	mux := http.NewServeMux()
+
+	mux.HandleFunc("POST /oauth2/v1/token", func(w http.ResponseWriter, r *http.Request) {
+		n := int(fs.tokenRequests.Add(1))
+		if n <= len(fs.tokenStatus) {
+			code := fs.tokenStatus[n-1]
+			if fs.tokenReset && n == 1 && code == http.StatusTooManyRequests {
+				now := time.Now()
+				w.Header().Set("Date", now.UTC().Format(http.TimeFormat))
+				w.Header().Set("X-Rate-Limit-Reset", strconv.FormatInt(now.Unix()+1, 10))
+			}
+			http.Error(w, http.StatusText(code), code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"test-access-token","token_type":"Bearer","expires_in":3600}`)
+	})
 
 	mux.HandleFunc("GET /api/v1/users", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

@@ -88,7 +88,7 @@ const (
 // and detects deletions via idsets.
 func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub entcollect.Publisher, log *slog.Logger) error {
 	var skipped skippedEnrichment
-	cli, key, err := p.authClient(ctx)
+	cli, key, err := p.authClient(ctx, log)
 	if err != nil {
 		return fmt.Errorf("okta: auth: %w", err)
 	}
@@ -262,7 +262,7 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 // full sync.
 func (p *Provider) IncrementalSync(ctx context.Context, store entcollect.Store, pub entcollect.Publisher, log *slog.Logger) error {
 	var skipped skippedEnrichment
-	cli, key, err := p.authClient(ctx)
+	cli, key, err := p.authClient(ctx, log)
 	if err != nil {
 		return fmt.Errorf("okta: auth: %w", err)
 	}
@@ -416,12 +416,12 @@ func loadCursor(store entcollect.Store, updateKey, syncKey string) (time.Time, e
 // auth, the base client is returned with the token. For OAuth2, a new
 // client with an OAuth2 transport is returned (key is empty since the
 // transport sets Authorization).
-func (p *Provider) authClient(ctx context.Context) (*http.Client, string, error) {
+func (p *Provider) authClient(ctx context.Context, log *slog.Logger) (*http.Client, string, error) {
 	if p.cfg.Token != "" {
 		return p.client, p.cfg.Token, nil
 	}
 	if p.cfg.OAuth2 != nil {
-		cli, err := newOAuth2Client(ctx, p.client, *p.cfg.OAuth2)
+		cli, err := newOAuth2Client(ctx, p.client, *p.cfg.OAuth2, log)
 		if err != nil {
 			return nil, "", err
 		}
