@@ -7,6 +7,8 @@ package ad
 import (
 	"crypto/tls"
 	"errors"
+	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -75,6 +77,7 @@ var (
 	errInvalidSync     = errors.New("sync_interval must be positive")
 	errInvalidUpdate   = errors.New("update_interval must be positive")
 	errSyncNotLonger   = errors.New("sync_interval must be greater than update_interval")
+	errTLSNeedsLDAPS   = errors.New("TLS is configured, but ad_url does not use ldaps://; use an ldaps:// URL or remove the TLS settings")
 )
 
 // Validate returns an error if the Config is invalid.
@@ -105,6 +108,17 @@ func (c *Config) Validate() error {
 	_, err := ldap.ParseDN(c.BaseDN)
 	if err != nil {
 		return err
+	}
+	// TLS is only used for ldaps:// URLs, so with any other URL the TLS
+	// settings would be ignored and the bind sent unencrypted.
+	if c.TLS != nil {
+		u, err := url.Parse(c.URL)
+		if err != nil {
+			return fmt.Errorf("invalid ad_url: %w", err)
+		}
+		if u.Scheme != "ldaps" {
+			return errTLSNeedsLDAPS
+		}
 	}
 	return nil
 }
