@@ -96,9 +96,12 @@ func parseBaseDN(base *ldap.DN) parsedBaseDN {
 
 // validateGroupDNs queries LDAP to verify which of the potential group DNs
 // are actually groups (objectClass=group) vs containers or other object types.
-func validateGroupDNs(conn *ldap.Conn, potentialGroupDNs []string) []string {
+// A DN that does not exist is not a group. Any other search error is
+// returned: treating it as "not a group" would search the wrong scope, and
+// a full sync would then report the entities it missed as deleted.
+func validateGroupDNs(conn *ldap.Conn, potentialGroupDNs []string) ([]string, error) {
 	if len(potentialGroupDNs) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	var confirmedGroups []string
@@ -113,15 +116,35 @@ func validateGroupDNs(conn *ldap.Conn, potentialGroupDNs []string) []string {
 		}
 
 		result, err := conn.Search(srch)
-		if err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
 			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("check whether %s is a group: %w", dn, err)
 		}
 		if len(result.Entries) > 0 {
 			confirmedGroups = append(confirmedGroups, dn)
 		}
 	}
 
-	return confirmedGroups
+	return confirmedGroups, nil
+}
+
+// searchScope returns the base DN to search under base, and a filter that
+// limits the search to members of the groups named in base, if there are
+// any. When base names a group, the search is of the container holding
+// the group, filtered to the group's members. Otherwise the search is of
+// base itself and the filter is empty.
+func searchScope(conn *ldap.Conn, base *ldap.DN) (baseDN, memberOfFilter string, err error) {
+	parsed := parseBaseDN(base)
+	confirmedGroups, err := validateGroupDNs(conn, parsed.potentialGroupDNs)
+	if err != nil {
+		return "", "", err
+	}
+	if len(confirmedGroups) == 0 {
+		return parsed.originalBaseDN, "", nil
+	}
+	return parsed.containerBaseDN, buildMemberOfFilter(confirmedGroups), nil
 }
 
 // buildMemberOfFilter creates an LDAP memberOf filter from a list of group DNs.
@@ -182,15 +205,9 @@ func GetDetails(ctx context.Context, query, addr, user, pass string, base *ldap.
 		sinceFmtd = since.Format(denseTimeLayout)
 	}
 
-	parsed := parseBaseDN(base)
-	confirmedGroups := validateGroupDNs(conn, parsed.potentialGroupDNs)
-
-	var baseDN, memberOfFilter string
-	if len(confirmedGroups) > 0 {
-		baseDN = parsed.containerBaseDN
-		memberOfFilter = buildMemberOfFilter(confirmedGroups)
-	} else {
-		baseDN = parsed.originalBaseDN
+	baseDN, memberOfFilter, err := searchScope(conn, base)
+	if err != nil {
+		return nil, err
 	}
 
 	// Get groups in the directory. Get all groups independent of the
@@ -247,7 +264,9 @@ func GetDetails(ctx context.Context, query, addr, user, pass string, base *ldap.
 				if err != nil {
 					errs = append(errs, fmt.Errorf("failed to collect entities of changed groups: %w: %w", ErrEntities, err))
 				} else {
-					for dn, u := range collate(ents, changedGroups.Entries, entTyp).Entries {
+					// Members of changed groups are listed with all their
+					// groups, not only the changed ones.
+					for dn, u := range collate(ents, groups.Entries, entTyp).Entries {
 						if _, ok := entities.Entries[dn]; ok {
 							continue
 						}
@@ -282,8 +301,10 @@ func GetDetails(ctx context.Context, query, addr, user, pass string, base *ldap.
 	return docs, errors.Join(errs...)
 }
 
-// GetEmptyGroups returns groups that have no direct members. If since is
-// non-zero, only groups with whenChanged since that time are returned.
+// GetEmptyGroups returns groups that have no direct members. The search is
+// scoped as in GetDetails: if base names a group, only groups that are
+// nested members of it are returned. If since is non-zero, only groups
+// with whenChanged since that time are returned.
 //
 // The connection is closed when ctx is done, and the returned error then
 // wraps ctx.Err().
@@ -300,17 +321,17 @@ func GetEmptyGroups(ctx context.Context, addr, user, pass string, base *ldap.DN,
 	}
 	defer release()
 
-	parsed := parseBaseDN(base)
-	baseDN := parsed.originalBaseDN
-	if len(parsed.potentialGroupDNs) > 0 {
-		baseDN = parsed.containerBaseDN
+	baseDN, memberOfFilter, err := searchScope(conn, base)
+	if err != nil {
+		return nil, err
 	}
 
-	filter := "(&(objectClass=group)(!(member=*)))"
+	filter := "(objectClass=group)(!(member=*))" + memberOfFilter
 	if !since.IsZero() {
 		const denseTimeLayout = "20060102150405.0Z"
-		filter = "(&(objectClass=group)(!(member=*))(whenChanged>=" + since.Format(denseTimeLayout) + "))"
+		filter += "(whenChanged>=" + since.Format(denseTimeLayout) + ")"
 	}
+	filter = "(&" + filter + ")"
 
 	result, err := search(conn, baseDN, filter, grpAttrs, pagingSize)
 	if err != nil {

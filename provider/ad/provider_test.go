@@ -12,7 +12,10 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -89,9 +92,9 @@ func TestFullSync_UsersAndDevices(t *testing.T) {
 		}
 	}
 
-	// Cursor should be written.
+	// The user cursor should be written.
 	var cursor time.Time
-	if err := store.Get("ad.cursor.when_changed", &cursor); err != nil {
+	if err := store.Get("ad.cursor.user.when_changed", &cursor); err != nil {
 		t.Errorf("get cursor: %v", err)
 	}
 	if cursor.IsZero() {
@@ -401,9 +404,9 @@ func TestIncrementalSync_NoCursorUsesZero(t *testing.T) {
 		t.Fatalf("got %d docs; want 1", len(docs))
 	}
 
-	// Cursor should be written using the update key.
+	// The user cursor should be written.
 	var cursor time.Time
-	if err := store.Get("ad.cursor.when_changed", &cursor); err != nil {
+	if err := store.Get("ad.cursor.user.when_changed", &cursor); err != nil {
 		t.Errorf("get cursor: %v", err)
 	}
 }
@@ -556,7 +559,7 @@ func TestFullSync_ConfiguredAttrsHaveIDsAndCursor(t *testing.T) {
 	}
 
 	var cursor time.Time
-	if err := store.Get("ad.cursor.when_changed", &cursor); err != nil {
+	if err := store.Get("ad.cursor.user.when_changed", &cursor); err != nil {
 		t.Fatalf("cursor not written: %v", err)
 	}
 	if cursor.IsZero() {
@@ -610,6 +613,280 @@ func TestFullSync_Cancelled(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("FullSync did not return after cancellation")
 	}
+}
+
+// TestIncrementalSync_CursorPerKind checks that a user changed before the
+// latest device change is still fetched by an incremental sync.
+func TestIncrementalSync_CursorPerKind(t *testing.T) {
+	fix := &ldapFixture{
+		users:   []ldapEntry{testEntry("alice", "20260101120000.0Z")},
+		devices: []ldapEntry{testEntry("host1", "20260601120000.0Z")},
+	}
+	url := startTestLDAPServer(t, fix)
+	p := newTestProvider(t, url)
+	store := newMemStore()
+	collectDocs(t.Context(), t, p, store, true)
+
+	// Bob changes after the last user change, but before the last
+	// device change.
+	fix.users = append(fix.users, testEntry("bob", "20260301120000.0Z"))
+	docs := filterByKind(collectDocs(t.Context(), t, p, store, false), entcollect.KindUser)
+	if !slices.ContainsFunc(docs, func(d entcollect.Document) bool { return d.ID == "cn=bob,dc=example,dc=com" }) {
+		t.Errorf("incremental sync user docs = %v; want bob", docIDs(docs))
+	}
+}
+
+// TestIncrementalSync_EmptyGroupCursor checks that an empty group changed
+// before the latest device change is still fetched by an incremental sync.
+func TestIncrementalSync_EmptyGroupCursor(t *testing.T) {
+	fix := &ldapFixture{
+		devices: []ldapEntry{testEntry("host1", "20260601120000.0Z")},
+		groups:  []ldapEntry{testEntry("one", "20260101120000.0Z")},
+	}
+	url := startTestLDAPServer(t, fix)
+	p := newConfiguredProvider(t, url, func(cfg *ad.Config) { cfg.IncludeEmptyGroups = true })
+	store := newMemStore()
+	collectDocs(t.Context(), t, p, store, true)
+	var cursor time.Time
+	if err := store.Get("ad.cursor.group.when_changed", &cursor); err != nil {
+		t.Fatalf("group cursor not written: %v", err)
+	}
+	if want := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC); !cursor.Equal(want) {
+		t.Errorf("group cursor = %v; want %v", cursor, want)
+	}
+
+	// Group two is created after the last empty group change, but before
+	// the last device change.
+	fix.groups = append(fix.groups, testEntry("two", "20260301120000.0Z"))
+	docs := filterByKind(collectDocs(t.Context(), t, p, store, false), entcollect.KindGroup)
+	if !slices.ContainsFunc(docs, func(d entcollect.Document) bool { return d.ID == "cn=two,dc=example,dc=com" }) {
+		t.Errorf("incremental sync group docs = %v; want two", docIDs(docs))
+	}
+}
+
+// TestIncrementalSync_SharedCursorFallback checks that a kind with no
+// cursor of its own uses the shared cursor from earlier versions, and that
+// a full sync removes the shared cursor.
+func TestIncrementalSync_SharedCursorFallback(t *testing.T) {
+	fix := &ldapFixture{users: []ldapEntry{testEntry("alice", "20260101120000.0Z")}}
+	ts, url := startLDAPServer(t, fix)
+	p := newTestProvider(t, url)
+	store := newMemStore()
+	shared := time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC)
+	if err := store.Set("ad.cursor.when_changed", shared); err != nil {
+		t.Fatalf("set shared cursor: %v", err)
+	}
+
+	collectDocs(t.Context(), t, p, store, false)
+	const want = "(whenChanged>=20251201000000.0Z)"
+	if !slices.ContainsFunc(ts.searchLog(), func(r searchRecord) bool {
+		return strings.Contains(r.filter, "objectCategory=person") && strings.Contains(r.filter, want)
+	}) {
+		t.Errorf("no user search with %s; searches: %v", want, ts.searchLog())
+	}
+
+	collectDocs(t.Context(), t, p, store, true)
+	var got time.Time
+	if err := store.Get("ad.cursor.when_changed", &got); !errors.Is(err, entcollect.ErrKeyNotFound) {
+		t.Errorf("shared cursor after full sync: got %v, err %v; want not found", got, err)
+	}
+}
+
+// TestIncrementalSync_ChangedGroupMembersHaveAllGroups checks that a user
+// sent again because one of its groups changed lists all its groups.
+func TestIncrementalSync_ChangedGroupMembersHaveAllGroups(t *testing.T) {
+	// The user cursor is the latest change to alice or her groups, so
+	// only the search for members of changed groups finds her, and only
+	// group two counts as changed.
+	alice := testEntry("alice", "20260101100000.0Z")
+	alice.attrs["memberOf"] = []string{"cn=one,dc=example,dc=com", "cn=two,dc=example,dc=com"}
+	fix := &ldapFixture{
+		users:  []ldapEntry{alice},
+		groups: []ldapEntry{testEntry("one", "20260101110000.0Z"), testEntry("two", "20260101120000.0Z")},
+	}
+	url := startTestLDAPServer(t, fix)
+	p := newTestProvider(t, url)
+	store := newMemStore()
+	collectDocs(t.Context(), t, p, store, true)
+
+	fix.groups[1].attrs["whenChanged"] = []string{"20260601120000.0Z"}
+	docs := filterByKind(collectDocs(t.Context(), t, p, store, false), entcollect.KindUser)
+	if len(docs) != 1 {
+		t.Fatalf("got %d user docs; want alice only: %v", len(docs), docIDs(docs))
+	}
+	e := docs[0].Fields["activedirectory"].(ad.Entry)
+	if len(e.Groups) != 2 {
+		t.Errorf("alice has %d groups after a group change; want 2: %v", len(e.Groups), e.Groups)
+	}
+}
+
+// TestFullSync_GroupMember checks that the member attribute is left out of
+// embedded groups unless group_attributes asks for it or
+// preserve_group_member_list is set.
+func TestFullSync_GroupMember(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		attr       string // The name the server gives the member attribute.
+		attrs      []string
+		preserve   bool
+		wantMember bool
+	}{
+		{name: "default", attr: "member", wantMember: false},
+		{name: "ranged", attr: "member;range=0-1499", wantMember: false},
+		{name: "requested", attr: "member", attrs: []string{"cn", "member"}, wantMember: true},
+		{name: "preserved", attr: "member", preserve: true, wantMember: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			alice := testEntry("alice", "20260101120000.0Z")
+			alice.attrs["memberOf"] = []string{"cn=one,dc=example,dc=com"}
+			grp := testEntry("one", "20260101120000.0Z")
+			grp.attrs[test.attr] = []string{alice.dn, "cn=bob,dc=example,dc=com"}
+			url := startTestLDAPServer(t, &ldapFixture{users: []ldapEntry{alice}, groups: []ldapEntry{grp}})
+			p := newConfiguredProvider(t, url, func(cfg *ad.Config) {
+				cfg.GrpAttrs = test.attrs
+				cfg.PreserveGroupMemberList = test.preserve
+			})
+
+			docs := filterByKind(collectDocs(t.Context(), t, p, newMemStore(), true), entcollect.KindUser)
+			if len(docs) != 1 {
+				t.Fatalf("got %d user docs; want 1", len(docs))
+			}
+			groups := docs[0].Fields["activedirectory"].(ad.Entry).Groups
+			if len(groups) != 1 {
+				t.Fatalf("got %d groups; want 1", len(groups))
+			}
+			_, gotMember := groups[0].(map[string]any)[test.attr]
+			if gotMember != test.wantMember {
+				t.Errorf("embedded group has member = %t; want %t", gotMember, test.wantMember)
+			}
+		})
+	}
+}
+
+// TestFullSync_EmptyGroupsScope checks that the empty group search stays
+// within a base DN that names a container, and is limited to members of a
+// base DN that names a group.
+func TestFullSync_EmptyGroupsScope(t *testing.T) {
+	admins := testEntry("Admins", "20260101120000.0Z")
+	admins.dn = "CN=Admins,CN=Users,DC=example,DC=com"
+	for _, test := range []struct {
+		name       string
+		baseDN     string
+		wantBase   string
+		wantFilter string
+	}{
+		{
+			name:     "container",
+			baseDN:   "CN=Users,DC=example,DC=com",
+			wantBase: "cn=Users,dc=example,dc=com",
+		},
+		{
+			name:       "group",
+			baseDN:     "CN=Admins,CN=Users,DC=example,DC=com",
+			wantBase:   "dc=example,dc=com",
+			wantFilter: "(memberOf:1.2.840.113556.1.4.1941:=cn=Admins,cn=Users,dc=example,dc=com)",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ts, url := startLDAPServer(t, &ldapFixture{groups: []ldapEntry{admins}})
+			p := newConfiguredProvider(t, url, func(cfg *ad.Config) {
+				cfg.BaseDN = test.baseDN
+				cfg.IncludeEmptyGroups = true
+			})
+			collectDocs(t.Context(), t, p, newMemStore(), true)
+
+			searches := ts.searchLog()
+			i := slices.IndexFunc(searches, func(r searchRecord) bool { return strings.Contains(r.filter, "!(member=*)") })
+			if i < 0 {
+				t.Fatalf("no empty group search; searches: %v", searches)
+			}
+			got := searches[i]
+			if got.base != test.wantBase {
+				t.Errorf("empty group search base = %q; want %q", got.base, test.wantBase)
+			}
+			switch {
+			case test.wantFilter == "" && strings.Contains(got.filter, "memberOf"):
+				t.Errorf("empty group search filter = %q; want no memberOf term", got.filter)
+			case test.wantFilter != "" && !strings.Contains(got.filter, test.wantFilter):
+				t.Errorf("empty group search filter = %q; want memberOf term %q", got.filter, test.wantFilter)
+			}
+		})
+	}
+}
+
+// TestFullSync_GroupCheckError checks that an error checking whether the
+// base DN names a group fails the sync, unless the DN does not exist.
+func TestFullSync_GroupCheckError(t *testing.T) {
+	const base = "CN=Admins,DC=example,DC=com"
+	for _, test := range []struct {
+		name    string
+		code    int
+		wantErr bool
+	}{
+		{name: "busy", code: gldap.ResultBusy, wantErr: true},
+		{name: "no_such_object", code: gldap.ResultNoSuchObject, wantErr: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fix := &ldapFixture{
+				users:           []ldapEntry{testEntry("alice", "20260101120000.0Z")},
+				baseObjectCodes: map[string]int{base: test.code},
+			}
+			ts, url := startLDAPServer(t, fix)
+			p := newConfiguredProvider(t, url, func(cfg *ad.Config) { cfg.BaseDN = base })
+
+			pub := func(context.Context, entcollect.Document) error { return nil }
+			log := slog.New(slog.NewTextHandler(&testLogWriter{t}, nil))
+			err := p.FullSync(t.Context(), newMemStore(), pub, log)
+			if (err != nil) != test.wantErr {
+				t.Fatalf("FullSync error = %v; want error %t", err, test.wantErr)
+			}
+			if test.wantErr {
+				return
+			}
+			// A DN that does not exist is not a group, so the base DN is
+			// searched as it is.
+			if !slices.ContainsFunc(ts.searchLog(), func(r searchRecord) bool {
+				return strings.Contains(r.filter, "objectCategory=person") && strings.EqualFold(r.base, base)
+			}) {
+				t.Errorf("no user search of %q; searches: %v", base, ts.searchLog())
+			}
+		})
+	}
+}
+
+// testEntry returns an entry for cn under dc=example,dc=com.
+func testEntry(cn, whenChanged string) ldapEntry {
+	dn := "cn=" + cn + ",dc=example,dc=com"
+	return ldapEntry{dn: dn, attrs: map[string][]string{
+		"cn":                {cn},
+		"distinguishedName": {dn},
+		"whenChanged":       {whenChanged},
+	}}
+}
+
+func docIDs(docs []entcollect.Document) []string {
+	ids := make([]string, len(docs))
+	for i, d := range docs {
+		ids[i] = d.ID
+	}
+	return ids
+}
+
+// newConfiguredProvider returns a provider like newTestProvider, with its
+// configuration changed by set.
+func newConfiguredProvider(t *testing.T, url string, set func(*ad.Config)) *ad.Provider {
+	t.Helper()
+	cfg := ad.DefaultConfig()
+	cfg.URL = url
+	cfg.BaseDN = "DC=example,DC=com"
+	cfg.User = "cn=admin,dc=example,dc=com"
+	cfg.Password = "pass"
+	set(&cfg)
+	p, err := ad.New(cfg)
+	if err != nil {
+		t.Fatalf("ad.New: %v", err)
+	}
+	return p
 }
 
 func collectDocs(ctx context.Context, t *testing.T, p *ad.Provider, store entcollect.Store, full bool) []entcollect.Document {
@@ -748,6 +1025,23 @@ func appendUnique(entries []ldapEntry, e ldapEntry) []ldapEntry {
 type testLDAPServer struct {
 	fix      *ldapFixture
 	searches atomic.Int64
+
+	mu  sync.Mutex
+	log []searchRecord
+}
+
+// searchRecord is a search the test LDAP server received.
+type searchRecord struct {
+	base   string
+	scope  gldap.Scope
+	filter string
+}
+
+// searchLog returns the searches the server has received.
+func (s *testLDAPServer) searchLog() []searchRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.log)
 }
 
 func (s *testLDAPServer) resetSearches()     { s.searches.Store(0) }
@@ -758,6 +1052,10 @@ type ldapFixture struct {
 	users   []ldapEntry
 	devices []ldapEntry
 	groups  []ldapEntry
+
+	// baseObjectCodes holds the result code for a base-object search of
+	// a DN. Other base-object searches succeed.
+	baseObjectCodes map[string]int
 }
 
 type ldapEntry struct {
@@ -778,6 +1076,32 @@ func (s *testLDAPServer) searchHandler(t testing.TB) gldap.HandlerFunc {
 
 		filter := msg.Filter
 		fix := s.fix
+		s.mu.Lock()
+		s.log = append(s.log, searchRecord{base: msg.BaseDN, scope: msg.Scope, filter: filter})
+		s.mu.Unlock()
+
+		if msg.Scope == gldap.BaseObject {
+			// A search of one entry, for example to check whether a DN
+			// is a group. DNs compare without regard to case, as in
+			// Active Directory.
+			code := gldap.ResultSuccess
+			for dn, c := range fix.baseObjectCodes {
+				if strings.EqualFold(dn, msg.BaseDN) {
+					code = c
+				}
+			}
+			if code == gldap.ResultSuccess && strings.Contains(filter, "objectClass=group") {
+				for _, g := range fix.groups {
+					if strings.EqualFold(g.dn, msg.BaseDN) {
+						_ = w.Write(r.NewSearchResponseEntry(g.dn))
+					}
+				}
+			}
+			done := r.NewSearchDoneResponse()
+			done.SetResultCode(code)
+			_ = w.Write(done)
+			return
+		}
 
 		var results []ldapEntry
 
@@ -795,6 +1119,7 @@ func (s *testLDAPServer) searchHandler(t testing.TB) gldap.HandlerFunc {
 		default:
 			t.Logf("unhandled filter: %s", filter)
 		}
+		results = changedSince(results, filter)
 
 		for _, entry := range results {
 			e := r.NewSearchResponseEntry(entry.dn)
@@ -809,6 +1134,28 @@ func (s *testLDAPServer) searchHandler(t testing.TB) gldap.HandlerFunc {
 		_ = w.Write(done)
 	}
 }
+
+// changedSince returns the entries that match the whenChanged>= term of
+// filter, or all of them if filter has none. Entries without whenChanged
+// always match.
+func changedSince(entries []ldapEntry, filter string) []ldapEntry {
+	m := whenChangedTerm.FindStringSubmatch(filter)
+	if m == nil {
+		return entries
+	}
+	var matched []ldapEntry
+	for _, e := range entries {
+		wc := e.attrs["whenChanged"]
+		// The timestamps have the same fixed layout, so they
+		// compare as strings.
+		if len(wc) == 0 || wc[0] >= m[1] {
+			matched = append(matched, e)
+		}
+	}
+	return matched
+}
+
+var whenChangedTerm = regexp.MustCompile(`\(whenChanged>=([0-9]{14}\.0Z)\)`)
 
 // memStore is a minimal in-memory entcollect.Store.
 type memStore struct {

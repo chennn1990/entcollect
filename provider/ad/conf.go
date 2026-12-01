@@ -33,6 +33,14 @@ type Config struct {
 	IncludeEmptyGroups bool     `json:"include_empty_groups"`
 	UserAttrs          []string `json:"user_attributes"`
 	GrpAttrs           []string `json:"group_attributes"`
+	// PreserveGroupMemberList keeps the member attribute of groups
+	// embedded in user and device documents. By default member is
+	// removed, because it lists every member of the group, unless GrpAttrs
+	// lists it. Active Directory returns at most MaxValRange values of an
+	// attribute, 1500 by default, and later ranges are not fetched, so
+	// a larger group keeps only the first range of its members, in an
+	// attribute named member;range=0-1499, for example.
+	PreserveGroupMemberList bool `json:"preserve_group_member_list"`
 	// PagingSize is the LDAP search page size. Zero uses 500
 	// (defaultPagingSize).
 	PagingSize uint32 `json:"ad_paging_size"`

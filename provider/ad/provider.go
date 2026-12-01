@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,15 +27,29 @@ import (
 	"github.com/elastic/entcollect/idset"
 )
 
-const (
-	keyCursorWhenChanged = "ad.cursor.when_changed"
-)
+// keyCursorWhenChanged is the key of the whenChanged cursor that users,
+// devices and empty groups used to share. Each now has its own cursor (see
+// cursorKey). IncrementalSync falls back to the shared cursor for a kind
+// with no cursor of its own, and FullSync deletes it.
+const keyCursorWhenChanged = "ad.cursor.when_changed"
+
+// cursorKey returns the key of the whenChanged cursor for kind: "user",
+// "device" or "group". Each kind has its own cursor because a cursor shared
+// across kinds skips a change to one kind that is older than the latest
+// change to another.
+func cursorKey(kind string) string {
+	return "ad.cursor." + kind + ".when_changed"
+}
 
 // Provider syncs Active Directory identities via the entcollect.Provider
 // interface.
 type Provider struct {
 	cfg    Config
 	baseDN *ldap.DN
+
+	// dropMember is whether to remove the member attribute from the
+	// groups embedded in user and device documents.
+	dropMember bool
 }
 
 var _ entcollect.Provider = (*Provider)(nil)
@@ -47,15 +62,16 @@ func New(cfg Config) (*Provider, error) {
 	}
 	cfg.UserAttrs = withMandatory(cfg.UserAttrs, "distinguishedName", "whenChanged")
 	cfg.GrpAttrs = withMandatory(cfg.GrpAttrs, "distinguishedName", "whenChanged")
-	return &Provider{cfg: cfg, baseDN: base}, nil
+	drop := !cfg.PreserveGroupMemberList && !slices.ContainsFunc(cfg.GrpAttrs, isMember)
+	return &Provider{cfg: cfg, baseDN: base, dropMember: drop}, nil
 }
 
 // FullSync enumerates all entities from Active Directory, emits a
-// document for each, and detects deletions via idsets. The
-// whenChanged cursor is reset to zero (full sync ignores it).
+// document for each, and detects deletions via idsets. It ignores the
+// whenChanged cursors, and sets each kind's cursor to the latest
+// whenChanged it saw for that kind.
 func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub entcollect.Publisher, log *slog.Logger) error {
 	now := time.Now().UTC()
-	var latestWhenChanged time.Time
 
 	if p.cfg.wantUsers() {
 		users := idset.New(p.cfg.IDSetShards, idset.WithPrefix("ad.users."))
@@ -66,14 +82,14 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 		if err != nil {
 			return err
 		}
-		if wc.After(latestWhenChanged) {
-			latestWhenChanged = wc
-		}
 		if err := p.emitDeletions(ctx, pub, users, entcollect.KindUser, "user.id", now); err != nil {
 			return err
 		}
 		if err := users.Save(store); err != nil {
 			return fmt.Errorf("ad: save users idset: %w", err)
+		}
+		if err := setCursor(store, "user", wc); err != nil {
+			return err
 		}
 	}
 
@@ -86,14 +102,14 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 		if err != nil {
 			return err
 		}
-		if wc.After(latestWhenChanged) {
-			latestWhenChanged = wc
-		}
 		if err := p.emitDeletions(ctx, pub, devices, entcollect.KindDevice, "device.id", now); err != nil {
 			return err
 		}
 		if err := devices.Save(store); err != nil {
 			return fmt.Errorf("ad: save devices idset: %w", err)
+		}
+		if err := setCursor(store, "device", wc); err != nil {
+			return err
 		}
 	}
 
@@ -106,20 +122,19 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 		if err != nil {
 			return err
 		}
-		if wc.After(latestWhenChanged) {
-			latestWhenChanged = wc
-		}
 		if err := p.emitDeletions(ctx, pub, groups, entcollect.KindGroup, "group.id", now); err != nil {
 			return err
 		}
 		if err := groups.Save(store); err != nil {
 			return fmt.Errorf("ad: save groups idset: %w", err)
 		}
-	}
-	if !latestWhenChanged.IsZero() {
-		if err := store.Set(keyCursorWhenChanged, latestWhenChanged); err != nil {
-			return fmt.Errorf("ad: set cursor: %w", err)
+		if err := setCursor(store, "group", wc); err != nil {
+			return err
 		}
+	}
+	// Every kind now has its own cursor, or none if it has no entities.
+	if err := store.Delete(keyCursorWhenChanged); err != nil {
+		return fmt.Errorf("ad: delete shared cursor: %w", err)
 	}
 	return nil
 }
@@ -129,49 +144,77 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 // way to distinguish "not returned because unchanged" from "deleted",
 // so running the idset would cause false deletions on the next full sync.
 func (p *Provider) IncrementalSync(ctx context.Context, store entcollect.Store, pub entcollect.Publisher, log *slog.Logger) error {
-	var since time.Time
-	err := store.Get(keyCursorWhenChanged, &since)
-	if err != nil && !isKeyNotFound(err) {
-		return fmt.Errorf("ad: get cursor: %w", err)
-	}
-
 	now := time.Now().UTC()
-	var latestWhenChanged time.Time
 
 	if p.cfg.wantUsers() {
+		since, err := getCursor(store, "user")
+		if err != nil {
+			return err
+		}
 		wc, err := p.syncEntities(ctx, pub, log, nil, "user", now, since)
 		if err != nil {
 			return err
 		}
-		if wc.After(latestWhenChanged) {
-			latestWhenChanged = wc
+		if err := setCursor(store, "user", wc); err != nil {
+			return err
 		}
 	}
 
 	if p.cfg.wantDevices() {
+		since, err := getCursor(store, "device")
+		if err != nil {
+			return err
+		}
 		wc, err := p.syncEntities(ctx, pub, log, nil, "device", now, since)
 		if err != nil {
 			return err
 		}
-		if wc.After(latestWhenChanged) {
-			latestWhenChanged = wc
+		if err := setCursor(store, "device", wc); err != nil {
+			return err
 		}
 	}
 
 	if p.cfg.IncludeEmptyGroups {
+		since, err := getCursor(store, "group")
+		if err != nil {
+			return err
+		}
 		wc, err := p.syncEmptyGroups(ctx, pub, log, nil, now, since)
 		if err != nil {
 			return err
 		}
-		if wc.After(latestWhenChanged) {
-			latestWhenChanged = wc
+		if err := setCursor(store, "group", wc); err != nil {
+			return err
 		}
 	}
+	return nil
+}
 
-	if !latestWhenChanged.IsZero() {
-		if err := store.Set(keyCursorWhenChanged, latestWhenChanged); err != nil {
-			return fmt.Errorf("ad: set cursor: %w", err)
-		}
+// getCursor returns the whenChanged cursor for kind. If kind has no cursor
+// of its own, it returns the shared cursor from before each kind had one,
+// or the zero time if there is neither.
+func getCursor(store entcollect.Store, kind string) (time.Time, error) {
+	var since time.Time
+	key := cursorKey(kind)
+	err := store.Get(key, &since)
+	if isKeyNotFound(err) {
+		key = keyCursorWhenChanged
+		err = store.Get(key, &since)
+	}
+	if err != nil && !isKeyNotFound(err) {
+		return time.Time{}, fmt.Errorf("ad: get %s cursor %s: %w", kind, key, err)
+	}
+	return since, nil
+}
+
+// setCursor sets the whenChanged cursor for kind to wc, unless wc is zero
+// because the sync saw no entities of that kind.
+func setCursor(store entcollect.Store, kind string, wc time.Time) error {
+	if wc.IsZero() {
+		return nil
+	}
+	if err := store.Set(cursorKey(kind), wc); err != nil {
+		return fmt.Errorf("ad: set %s cursor: %w", kind, err)
 	}
 	return nil
 }
@@ -199,6 +242,9 @@ func (p *Provider) syncEntities(ctx context.Context, pub entcollect.Publisher, l
 			action = entcollect.ActionModified
 		}
 
+		if p.dropMember {
+			dropMember(e.Groups)
+		}
 		err := pub(ctx, entcollect.Document{
 			ID:        e.ID,
 			Kind:      kind,
@@ -214,6 +260,31 @@ func (p *Provider) syncEntities(ctx context.Context, pub entcollect.Publisher, l
 		}
 	}
 	return latestWC, nil
+}
+
+// dropMember removes the member attribute from groups. Groups are embedded
+// in every entity that belongs to them, and member lists the DN of every
+// member, so it can make each entity's document very large.
+func dropMember(groups []any) {
+	for _, g := range groups {
+		g, ok := g.(map[string]any)
+		if !ok {
+			continue
+		}
+		for name := range g {
+			if isMember(name) {
+				delete(g, name)
+			}
+		}
+	}
+}
+
+// isMember reports whether name is the member attribute. Active Directory
+// names it member;range=0-1499, for example, when a group has more members
+// than it returns in one response.
+func isMember(name string) bool {
+	attr, _, _ := strings.Cut(name, ";")
+	return strings.EqualFold(attr, "member")
 }
 
 func (p *Provider) entityParams(entTyp string) (query string, kind entcollect.EntityKind, idField string) {
