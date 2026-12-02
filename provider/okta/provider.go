@@ -41,6 +41,8 @@ const (
 	keyCursorUserLastUpdate   = "okta.cursor.user.last_update"
 	keyCursorDeviceLastSync   = "okta.cursor.device.last_sync"
 	keyCursorDeviceLastUpdate = "okta.cursor.device.last_update"
+	keyCursorGroupLastSync    = "okta.cursor.group.last_sync"
+	keyCursorGroupLastUpdate  = "okta.cursor.group.last_update"
 )
 
 // Provider syncs Okta identities via the entcollect.Provider interface.
@@ -96,6 +98,29 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 	now := time.Now().UTC()
 	enrich := p.cfg.enrichmentSet()
 
+	// Groups are listed once and serve up to two purposes: the per-user
+	// membership mapping, and group documents. The listing is org-wide
+	// because a group with no members appears in no user's membership and
+	// would otherwise never be seen at all.
+	var (
+		allGroups   []Group
+		gs          *groupStore
+		wantMapping = p.cfg.wantUsers() && enrich["groups"]
+	)
+	if wantMapping || p.cfg.wantGroups() {
+		allGroups, err = p.paginateGroups(ctx, cli, key, lim, log)
+		if err != nil {
+			return err
+		}
+	}
+	if wantMapping {
+		gs, err = p.buildGroupMapping(ctx, cli, key, allGroups, lim, log)
+		if err != nil {
+			return err
+		}
+		defer gs.Close()
+	}
+
 	if p.cfg.wantUsers() {
 		users := idset.New(p.cfg.IDSetShards, idset.WithPrefix("okta.users."))
 		if err := users.Load(store); err != nil {
@@ -105,15 +130,6 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 		allUsers, latestUser, err := p.fetchAllUsers(ctx, cli, key, lim, log)
 		if err != nil {
 			return err
-		}
-
-		var gs *groupStore
-		if enrich["groups"] {
-			gs, err = p.bulkFetchGroupMapping(ctx, cli, key, lim, log)
-			if err != nil {
-				return err
-			}
-			defer gs.Close()
 		}
 
 		var supervisesMapping map[string][]SupervisedUser
@@ -249,6 +265,75 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 		if !latestDevice.IsZero() {
 			if err := store.Set(keyCursorDeviceLastSync, latestDevice); err != nil {
 				return fmt.Errorf("okta: set device cursor: %w", err)
+			}
+		}
+	}
+
+	if p.cfg.wantGroups() {
+		groups := idset.New(p.cfg.IDSetShards, idset.WithPrefix("okta.groups."))
+		if err := groups.Load(store); err != nil {
+			return fmt.Errorf("okta: load groups idset: %w", err)
+		}
+
+		// Fetched once for the whole sync, not once per group. A failure is
+		// not fatal: the group nodes are still worth collecting without the
+		// roles they grant.
+		var appRoles *groupAppRoles
+		if p.cfg.wantGroupAppRoles() {
+			appRoles, err = p.fetchGroupAppRoles(ctx, cli, key, lim, log)
+			if err != nil {
+				log.Warn("group application roles enrichment failed, continuing without it", "error", err)
+				skipped.add("group application roles", err)
+			}
+		}
+
+		var latestGroup time.Time
+		for i := range allGroups {
+			g := &allGroups[i]
+			if g.LastUpdated != nil && g.LastUpdated.After(latestGroup) {
+				latestGroup = *g.LastUpdated
+			}
+			groups.Add(g.ID)
+
+			action := entcollect.ActionDiscovered
+			if groups.WasPresent(g.ID) {
+				action = entcollect.ActionModified
+			}
+
+			fields := map[string]any{"okta": g, "group.id": g.ID}
+			groupName, _ := g.Profile["name"].(string)
+			if a := appRoles.forGroup(g.ID, groupName); len(a) != 0 {
+				fields["app_assignments"] = a
+			}
+			if err := pub(ctx, entcollect.Document{
+				ID:        g.ID,
+				Kind:      entcollect.KindGroup,
+				Action:    action,
+				Timestamp: now,
+				Fields:    fields,
+			}); err != nil {
+				return fmt.Errorf("okta: publish group: %w", err)
+			}
+		}
+
+		for _, id := range groups.Missing() {
+			if err := pub(ctx, entcollect.Document{
+				ID:        id,
+				Kind:      entcollect.KindGroup,
+				Action:    entcollect.ActionDeleted,
+				Timestamp: now,
+				Fields:    map[string]any{"group.id": id},
+			}); err != nil {
+				return fmt.Errorf("okta: publish group deletion: %w", err)
+			}
+		}
+
+		if err := groups.Save(store); err != nil {
+			return fmt.Errorf("okta: save groups idset: %w", err)
+		}
+		if !latestGroup.IsZero() {
+			if err := store.Set(keyCursorGroupLastSync, latestGroup); err != nil {
+				return fmt.Errorf("okta: set group cursor: %w", err)
 			}
 		}
 	}
@@ -391,6 +476,67 @@ func (p *Provider) IncrementalSync(ctx context.Context, store entcollect.Store, 
 		}
 	}
 
+	if p.cfg.wantGroups() {
+		groupSince, err := loadCursor(store, keyCursorGroupLastUpdate, keyCursorGroupLastSync)
+		if err != nil {
+			return err
+		}
+
+		query := url.Values{}
+		if !groupSince.IsZero() {
+			query.Set("search", fmt.Sprintf(`lastUpdated ge "%s"`, groupSince.Format(ISO8601)))
+		}
+
+		// The cursor tracks lastUpdated, which covers renames and profile
+		// edits. Membership changes move lastMembershipUpdated instead, and
+		// are not tracked here because the group document carries no members:
+		// membership reaches the graph from the user side.
+		groups, err := p.paginateGroupsQuery(ctx, cli, key, query, lim, log)
+		if err != nil {
+			return err
+		}
+
+		// Fetched once for the whole sync, not once per group, and only when
+		// there are groups to attach them to. A failure is not fatal: the
+		// group is still worth republishing without the roles it grants.
+		var appRoles *groupAppRoles
+		if p.cfg.wantGroupAppRoles() && len(groups) != 0 {
+			appRoles, err = p.fetchGroupAppRoles(ctx, cli, key, lim, log)
+			if err != nil {
+				log.Warn("group application roles enrichment failed, continuing without it", "error", err)
+				skipped.add("group application roles", err)
+			}
+		}
+
+		var latestGroup time.Time
+		for i := range groups {
+			g := &groups[i]
+			if g.LastUpdated != nil && g.LastUpdated.After(latestGroup) {
+				latestGroup = *g.LastUpdated
+			}
+			fields := map[string]any{"okta": g, "group.id": g.ID}
+			groupName, _ := g.Profile["name"].(string)
+			if a := appRoles.forGroup(g.ID, groupName); len(a) != 0 {
+				fields["app_assignments"] = a
+			}
+			if err := pub(ctx, entcollect.Document{
+				ID:        g.ID,
+				Kind:      entcollect.KindGroup,
+				Action:    entcollect.ActionModified,
+				Timestamp: now,
+				Fields:    fields,
+			}); err != nil {
+				return fmt.Errorf("okta: publish group: %w", err)
+			}
+		}
+
+		if !latestGroup.IsZero() {
+			if err := store.Set(keyCursorGroupLastUpdate, latestGroup); err != nil {
+				return fmt.Errorf("okta: set group cursor: %w", err)
+			}
+		}
+	}
+
 	return skipped.err()
 }
 
@@ -470,15 +616,10 @@ func (p *Provider) paginateUsers(ctx context.Context, cli *http.Client, key stri
 	return all, latest, nil
 }
 
-// bulkFetchGroupMapping fetches all groups and their members, writing
+// buildGroupMapping fetches the members of each listed group, writing
 // edges into a scratch database. Returns a groupStore handle for per-user
 // group lookup. The caller must call Close on the returned handle.
-func (p *Provider) bulkFetchGroupMapping(ctx context.Context, cli *http.Client, key string, lim *RateLimiter, log *slog.Logger) (*groupStore, error) {
-	allGroups, err := p.paginateGroups(ctx, cli, key, lim, log)
-	if err != nil {
-		return nil, err
-	}
-
+func (p *Provider) buildGroupMapping(ctx context.Context, cli *http.Client, key string, allGroups []Group, lim *RateLimiter, log *slog.Logger) (*groupStore, error) {
 	gs, err := newGroupStore(p.cfg.ScratchDir)
 	if err != nil {
 		return nil, fmt.Errorf("okta: open scratch for groups: %w", err)
@@ -490,7 +631,13 @@ func (p *Provider) bulkFetchGroupMapping(ctx context.Context, cli *http.Client, 
 			gs.Close()
 			return nil, err
 		}
-		if err := gs.addGroupMembers(g, members); err != nil {
+		// Only the fields the per-user membership endpoint would have
+		// returned are kept here. The org-wide listing carries more, but
+		// putting it on the user document would both change that document's
+		// shape and make it differ from the legacy collector's, which has
+		// only the per-user endpoint to work from.
+		membership := Group{ID: g.ID, Profile: g.Profile}
+		if err := gs.addGroupMembers(membership, members); err != nil {
 			gs.Close()
 			return nil, fmt.Errorf("okta: write group %s members: %w", g.ID, err)
 		}
@@ -500,7 +647,119 @@ func (p *Provider) bulkFetchGroupMapping(ctx context.Context, cli *http.Client, 
 }
 
 func (p *Provider) paginateGroups(ctx context.Context, cli *http.Client, key string, lim *RateLimiter, log *slog.Logger) ([]Group, error) {
-	query := url.Values{}
+	return p.paginateGroupsQuery(ctx, cli, key, url.Values{}, lim, log)
+}
+
+// fetchGroupAppRoles returns, per group ID, the application assignments that
+// grant it roles. The listing is per application rather than per group: one
+// call finds the applications, then one paged listing per application returns
+// every group assigned to it. That keeps the cost proportional to the number
+// of federation applications, which is small, rather than to the number of
+// groups.
+func (p *Provider) fetchGroupAppRoles(ctx context.Context, cli *http.Client, key string, lim *RateLimiter, log *slog.Logger) (*groupAppRoles, error) {
+	out := &groupAppRoles{byGroupID: make(map[string][]AppAssignment)}
+
+	for _, name := range p.cfg.groupAppNames() {
+		query := url.Values{}
+		query.Set("filter", fmt.Sprintf(`name eq %q`, name))
+		if p.cfg.BatchSize > 0 {
+			query.Set("limit", fmt.Sprint(p.cfg.BatchSize))
+		}
+
+		var apps []App
+		for {
+			batch, headers, err := getApps(ctx, cli, p.cfg.Domain, key, query, lim, log)
+			if err != nil {
+				return nil, fmt.Errorf("okta: list %s applications: %w", name, err)
+			}
+			apps = append(apps, batch...)
+
+			query, err = Next(headers)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return nil, fmt.Errorf("okta: parse application pagination: %w", err)
+			}
+		}
+		if len(apps) == 0 {
+			log.Info("no application found, no group roles to collect", "app", name)
+			continue
+		}
+
+		for _, app := range apps {
+			// With group mapping enabled the application derives roles from
+			// group names and stores nothing on the assignment, usually
+			// dropping the explicit assignment altogether. Listing its groups
+			// would return an empty set, so take the mapper instead.
+			mapper, err := NewGroupRoleMapper(app)
+			if err != nil {
+				return nil, err
+			}
+			if mapper != nil {
+				log.Info("application maps roles from group names", "app", app.ID)
+				out.mappers = append(out.mappers, mapper)
+				continue
+			}
+
+			groupQuery := url.Values{}
+			if p.cfg.BatchSize > 0 {
+				groupQuery.Set("limit", fmt.Sprint(p.cfg.BatchSize))
+			}
+			for {
+				batch, headers, err := getAppGroupAssignments(ctx, cli, p.cfg.Domain, key, app.ID, groupQuery, lim, log)
+				if err != nil {
+					return nil, fmt.Errorf("okta: list group assignments for application %s: %w", app.ID, err)
+				}
+				for _, a := range batch {
+					out.byGroupID[a.ID] = append(out.byGroupID[a.ID], AppAssignment{
+						AppID:    app.ID,
+						AppName:  app.Name,
+						AppLabel: app.Label,
+						Profile:  a.Profile,
+						Roles:    NormalizeSAMLRoles(a.Profile),
+					})
+				}
+
+				groupQuery, err = Next(headers)
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					return nil, fmt.Errorf("okta: parse assignment pagination: %w", err)
+				}
+			}
+		}
+	}
+
+	return out, nil
+}
+
+// groupAppRoles holds the result of reading the configured applications. The
+// two fields are the two ways an application can express what it grants a
+// group: byGroupID for applications that store roles on the assignment, and
+// mappers for those that derive them from the group's name.
+type groupAppRoles struct {
+	byGroupID map[string][]AppAssignment
+	mappers   []*GroupRoleMapper
+}
+
+// forGroup returns everything the configured applications grant one group.
+func (g *groupAppRoles) forGroup(id, name string) []AppAssignment {
+	if g == nil {
+		return nil
+	}
+	assignments := g.byGroupID[id]
+	for _, m := range g.mappers {
+		if a := m.Assignment(name); a != nil {
+			assignments = append(assignments, *a)
+		}
+	}
+	return assignments
+}
+
+// paginateGroupsQuery pages the org-wide group listing, optionally filtered.
+func (p *Provider) paginateGroupsQuery(ctx context.Context, cli *http.Client, key string, query url.Values, lim *RateLimiter, log *slog.Logger) ([]Group, error) {
 	if p.cfg.BatchSize > 0 {
 		query.Set("limit", fmt.Sprint(p.cfg.BatchSize))
 	}

@@ -29,12 +29,25 @@ type Config struct {
 	OAuth2 *OAuth2Config `json:"oauth2,omitempty"`
 
 	// Dataset controls which entity kinds are synced: "", "all", "users",
-	// or "devices". Empty and "all" are equivalent and sync both.
+	// "devices" or "groups". Empty and "all" are equivalent and sync all
+	// three. Groups are gated here rather than through EnrichWith because
+	// EnrichWith decorates the user document, while a group is an entity
+	// kind of its own.
 	Dataset string `json:"dataset"`
 
 	// EnrichWith controls optional per-user enrichment. Valid values:
 	// groups, factors, roles, permissions, devices, supervises, none.
 	EnrichWith []string `json:"enrich_with"`
+
+	// CollectGroupAppRoles enables reading the roles an application grants to
+	// each group. For a cloud federation application this is the only record
+	// anywhere of which groups can assume which cloud roles: the cloud's own
+	// trust policy names the federation provider, never the group.
+	CollectGroupAppRoles bool `json:"collect_group_app_roles"`
+
+	// GroupAppNames limits which applications are read when
+	// CollectGroupAppRoles is set. Empty uses defaultGroupAppNames.
+	GroupAppNames []string `json:"group_app_names"`
 
 	// BatchSize is the page size for full-sync user, group and group
 	// member listings. Zero uses the API's default. It must not be
@@ -82,7 +95,7 @@ var (
 	errInvalidSync       = errors.New("sync_interval must be positive")
 	errInvalidUpdate     = errors.New("update_interval must be positive")
 	errSyncNotLonger     = errors.New("sync_interval must be greater than update_interval")
-	errInvalidDataset    = errors.New("dataset must be 'all', 'users', 'devices' or empty")
+	errInvalidDataset    = errors.New("dataset must be 'all', 'users', 'devices', 'groups' or empty")
 	errInvalidEnrichment = errors.New("unknown enrich_with value")
 
 	errOAuth2MissingClientID = errors.New("oauth2: client_id is required")
@@ -130,7 +143,7 @@ func (c *Config) Validate() error {
 		return errSyncNotLonger
 	}
 	switch strings.ToLower(c.Dataset) {
-	case "", "all", "users", "devices":
+	case "", "all", "users", "devices", "groups":
 	default:
 		return errInvalidDataset
 	}
@@ -170,6 +183,32 @@ func (c *Config) wantUsers() bool {
 func (c *Config) wantDevices() bool {
 	switch strings.ToLower(c.Dataset) {
 	case "", "all", "devices":
+		return true
+	default:
+		return false
+	}
+}
+
+// defaultGroupAppNames is the Okta application name of the AWS Account
+// Federation integration, which is the app this was written for. It is
+// configurable because the same assignment shape is used by other cloud
+// federation applications.
+var defaultGroupAppNames = []string{"amazon_aws"}
+
+func (c *Config) groupAppNames() []string {
+	if len(c.GroupAppNames) == 0 {
+		return defaultGroupAppNames
+	}
+	return c.GroupAppNames
+}
+
+func (c *Config) wantGroupAppRoles() bool {
+	return c.CollectGroupAppRoles && c.wantGroups()
+}
+
+func (c *Config) wantGroups() bool {
+	switch strings.ToLower(c.Dataset) {
+	case "", "all", "groups":
 		return true
 	default:
 		return false
